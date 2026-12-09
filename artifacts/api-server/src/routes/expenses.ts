@@ -1,7 +1,7 @@
 import { Router, type IRouter } from "express";
 import { eq, desc, sql, and } from "drizzle-orm";
 import { db, expensesTable, expenseCategoriesTable, journalEntriesTable } from "@workspace/db";
-import { postExpenseTx } from "../services/accounting";
+import { CLOSED_PERIOD_MESSAGE, postExpenseTx } from "../services/accounting";
 
 const router: IRouter = Router();
 
@@ -85,16 +85,24 @@ router.get("/expenses", async (req, res): Promise<void> => {
 router.post("/expenses", async (req, res): Promise<void> => {
   const { categoryId, date, amount, description, paymentMethod, receiptRef, addedBy } = req.body;
   if (!date || !amount) { res.status(400).json({ error: "date and amount required" }); return; }
-  const expense = await db.transaction(async tx => {
-    const [row] = await tx.insert(expensesTable).values({
-      categoryId: categoryId ? parseInt(categoryId) : null,
-      date, amount: String(amount), description, paymentMethod: paymentMethod ?? "cash",
-      receiptRef, addedBy,
-    }).returning();
-    await postExpenseTx(tx, row.id, (req as any).session?.staffId);
-    return row;
-  });
-  res.status(201).json({ ...expense, amount: Number(expense.amount) });
+  try {
+    const expense = await db.transaction(async tx => {
+      const [row] = await tx.insert(expensesTable).values({
+        categoryId: categoryId ? parseInt(categoryId) : null,
+        date, amount: String(amount), description, paymentMethod: paymentMethod ?? "cash",
+        receiptRef, addedBy,
+      }).returning();
+      await postExpenseTx(tx, row.id, (req as any).session?.staffId);
+      return row;
+    });
+    res.status(201).json({ ...expense, amount: Number(expense.amount) });
+  } catch (error) {
+    if (error instanceof Error && error.message === "ACCOUNTING_PERIOD_CLOSED") {
+      res.status(409).json({ error: CLOSED_PERIOD_MESSAGE });
+      return;
+    }
+    throw error;
+  }
 });
 
 router.put("/expenses/:id", async (req, res): Promise<void> => {

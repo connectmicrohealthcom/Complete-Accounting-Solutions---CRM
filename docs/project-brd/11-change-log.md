@@ -1,5 +1,15 @@
 # Change Log
 
+## 10 December 2026 — CAS-ACC-003 period controls and ledger drill-down
+
+- Add a Periods tab for validating date ranges and confirming a close under the existing administrator and manager permissions.
+- Enforce the existing closed-period policy on manual journals, reversals, POS sales and expenses. A closed period returns a conflict. The record, journal and related changes roll back together when posting is blocked.
+- Close and posting transactions coordinate in PostgreSQL. Posted journals and reversed originals are included according to their recorded entry dates. Close checks balance and line count, records the actor and timestamp, and writes an audit record.
+- Explicit posting retries return the original sale or expense journal, preserving its link after reversal and period close.
+- Trial balance account names open the matching posted and reversed journal entries. Journal history shows the source reference where available.
+- Fiscal calendar, reopening permissions, opening balances, VAT, settlement recognition and inventory costing remain subject to approval.
+
+
 ## 10 December 2026 — CAS-ACC-002 manual journals
 
 - Expose the existing manual journal posting workflow on the Accounting page and show reversed journals in journal history.
