@@ -1,8 +1,30 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import {
-  accountsTable, journalEntriesTable, journalLinesTable, salesTable, saleItemsTable,
+  accountsTable, accountingPeriodsTable, db, journalEntriesTable, journalLinesTable, salesTable,
   expensesTable, taxCodesTable,
 } from "@workspace/db";
+
+type AccountingTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+export const CLOSED_PERIOD_MESSAGE = "Accounting period is closed";
+
+// Concurrent postings can proceed together. Closing takes the exclusive lock
+// until validation, period status and the audit record commit together.
+export async function lockPeriodClosing(tx: AccountingTransaction) {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(1128354560, 1)`);
+}
+
+export async function assertOpenPeriod(tx: AccountingTransaction, date: string) {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock_shared(1128354560, 1)`);
+  const [closed] = await tx.select({ id: accountingPeriodsTable.id })
+    .from(accountingPeriodsTable)
+    .where(and(
+      lte(accountingPeriodsTable.startDate, date),
+      gte(accountingPeriodsTable.endDate, date),
+      eq(accountingPeriodsTable.status, "closed"),
+    )).limit(1);
+  if (closed) throw new Error("ACCOUNTING_PERIOD_CLOSED");
+}
 
 export const DEFAULT_ACCOUNTS = [
   ["1000","Cash","asset"],["1010","Card Clearing","asset"],["1020","Bank","asset"],["1100","Accounts Receivable","asset"],
@@ -32,19 +54,21 @@ async function accountId(tx: any, code: string) {
   return row.id;
 }
 
-async function isPosted(tx: any, referenceType: string, referenceId: number) {
+async function findOriginalPosting(tx: AccountingTransaction, referenceType: string, referenceId: number) {
   const [row] = await tx.select({ id: journalEntriesTable.id }).from(journalEntriesTable)
-    .where(and(eq(journalEntriesTable.referenceType, referenceType), eq(journalEntriesTable.referenceId, referenceId), eq(journalEntriesTable.status, "posted"))).limit(1);
+    .where(and(eq(journalEntriesTable.referenceType, referenceType), eq(journalEntriesTable.referenceId, referenceId), inArray(journalEntriesTable.status, ["posted", "reversed"]), isNull(journalEntriesTable.reversalOfId)))
+    .orderBy(journalEntriesTable.id).limit(1);
   return row?.id ?? null;
 }
 
-export async function postSaleTx(tx: any, saleId: number, actorId?: number | null) {
-  await ensureDefaultAccounts(tx);
-  const existing = await isPosted(tx, "sale", saleId);
-  if (existing) return existing;
-  const [sale] = await tx.select().from(salesTable).where(eq(salesTable.id, saleId));
+export async function postSaleTx(tx: AccountingTransaction, saleId: number, actorId?: number | null) {
+  const [sale] = await tx.select().from(salesTable).where(eq(salesTable.id, saleId)).for("update");
   if (!sale) throw new Error("SALE_NOT_FOUND");
-  const [items] = await Promise.all([tx.select().from(saleItemsTable).where(eq(saleItemsTable.saleId, saleId))]);
+  const existing = await findOriginalPosting(tx, "sale", saleId);
+  if (existing !== null) return existing;
+  const entryDate = sale.createdAt.toISOString().slice(0, 10);
+  await assertOpenPeriod(tx, entryDate);
+  await ensureDefaultAccounts(tx);
   const debitCode = sale.paymentMethod === "cash" ? "1000"
     : sale.paymentMethod === "bank_transfer" ? "1020"
     : sale.paymentMethod === "wallet" ? "2300"
@@ -53,7 +77,7 @@ export async function postSaleTx(tx: any, saleId: number, actorId?: number | nul
   const debit = await accountId(tx, debitCode);
   const revenue = await accountId(tx, "4000");
   const [entry] = await tx.insert(journalEntriesTable).values({
-    entryDate: sale.createdAt.toISOString().slice(0,10),
+    entryDate,
     description: `Sale #${sale.id}`,
     referenceType: "sale", referenceId: sale.id, source: "sale", createdBy: actorId ?? null,
   }).returning();
@@ -64,12 +88,13 @@ export async function postSaleTx(tx: any, saleId: number, actorId?: number | nul
   return entry.id;
 }
 
-export async function postExpenseTx(tx: any, expenseId: number, actorId?: number | null) {
-  await ensureDefaultAccounts(tx);
-  const existing = await isPosted(tx, "expense", expenseId);
-  if (existing) return existing;
-  const [expense] = await tx.select().from(expensesTable).where(eq(expensesTable.id, expenseId));
+export async function postExpenseTx(tx: AccountingTransaction, expenseId: number, actorId?: number | null) {
+  const [expense] = await tx.select().from(expensesTable).where(eq(expensesTable.id, expenseId)).for("update");
   if (!expense) throw new Error("EXPENSE_NOT_FOUND");
+  const existing = await findOriginalPosting(tx, "expense", expenseId);
+  if (existing !== null) return existing;
+  await assertOpenPeriod(tx, expense.date);
+  await ensureDefaultAccounts(tx);
   const debit = await accountId(tx, "6000");
   const credit = expense.paymentMethod === "bank_transfer" ? await accountId(tx, "1020") : await accountId(tx, "1000");
   const [entry] = await tx.insert(journalEntriesTable).values({

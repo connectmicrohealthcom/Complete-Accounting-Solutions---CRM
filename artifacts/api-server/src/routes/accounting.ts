@@ -1,7 +1,7 @@
 import { Router, type IRouter } from "express";
 import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import { db, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
-import { postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
+import { assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
 const router: IRouter = Router();
 
@@ -16,12 +16,6 @@ function journalAmount(input: unknown) {
   if (!match) throw new Error("INVALID_JOURNAL");
   const fraction = (match[2] ?? "").padEnd(2, "0");
   return { decimal: `${match[1]}.${fraction}`, minorUnits: BigInt(match[1] + fraction) };
-}
-
-async function assertOpenPeriod(tx: any, date: string) {
-  const [closed] = await tx.select({ id: accountingPeriodsTable.id }).from(accountingPeriodsTable)
-    .where(and(lte(accountingPeriodsTable.startDate, date), gte(accountingPeriodsTable.endDate, date), eq(accountingPeriodsTable.status, "closed"))).limit(1);
-  if (closed) throw new Error("ACCOUNTING_PERIOD_CLOSED");
 }
 
 async function audit(tx: any, action: string, entityType: string, entityId: number | null, beforeData: unknown, afterData: unknown, actorId?: number) {
@@ -86,16 +80,30 @@ router.post("/accounting/journals", async (req,res) => {
       return entry;
     });
     res.status(201).json(result);
-  }catch(e){const m=e instanceof Error?e.message:"";const map:any={ACCOUNTING_PERIOD_CLOSED:[409,"Accounting period is closed"],JOURNAL_NOT_BALANCED:[400,"Journal entry must balance debits and credits"],INVALID_JOURNAL:[400,"Enter a description and at least two debit or credit lines with up to two decimal places"],INVALID_JOURNAL_ACCOUNT:[400,"Select an active account for each journal line"],INVALID_DATE:[400,"Invalid accounting date"]};if(map[m]){res.status(map[m][0]).json({error:map[m][1]});return;}throw e;}
+  }catch(e){const m=e instanceof Error?e.message:"";const map:any={ACCOUNTING_PERIOD_CLOSED:[409,CLOSED_PERIOD_MESSAGE],JOURNAL_NOT_BALANCED:[400,"Journal entry must balance debits and credits"],INVALID_JOURNAL:[400,"Enter a description and at least two debit or credit lines with up to two decimal places"],INVALID_JOURNAL_ACCOUNT:[400,"Select an active account for each journal line"],INVALID_DATE:[400,"Invalid accounting date"]};if(map[m]){res.status(map[m][0]).json({error:map[m][1]});return;}throw e;}
 });
 
 router.post("/accounting/post-sale/:id", async(req,res)=>{
   try{const id=await db.transaction(tx=>postSaleTx(tx,Number(req.params.id),(req as any).session?.staffId));res.status(201).json({journalEntryId:id});}
-  catch(e){res.status(400).json({error:e instanceof Error?e.message:"Unable to post sale"});}
+  catch (error) {
+    const message = error instanceof Error ? error.message : "Unable to post sale";
+    if (message === "ACCOUNTING_PERIOD_CLOSED") {
+      res.status(409).json({ error: CLOSED_PERIOD_MESSAGE });
+      return;
+    }
+    res.status(400).json({ error: message });
+  }
 });
 router.post("/accounting/post-expense/:id", async(req,res)=>{
   try{const id=await db.transaction(tx=>postExpenseTx(tx,Number(req.params.id),(req as any).session?.staffId));res.status(201).json({journalEntryId:id});}
-  catch(e){res.status(400).json({error:e instanceof Error?e.message:"Unable to post expense"});}
+  catch (error) {
+    const message = error instanceof Error ? error.message : "Unable to post expense";
+    if (message === "ACCOUNTING_PERIOD_CLOSED") {
+      res.status(409).json({ error: CLOSED_PERIOD_MESSAGE });
+      return;
+    }
+    res.status(400).json({ error: message });
+  }
 });
 
 router.post("/accounting/journals/:id/reverse", async(req,res)=>{
@@ -104,10 +112,11 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
     const result=await db.transaction(async tx=>{
       const [original]=await tx.select().from(journalEntriesTable).where(eq(journalEntriesTable.id,id)).for("update");
       if(!original || original.status!=="posted") throw new Error("JOURNAL_NOT_POSTED");
-      await assertOpenPeriod(tx, new Date().toISOString().slice(0,10));
+      const entryDate = new Date().toISOString().slice(0, 10);
+      await assertOpenPeriod(tx, entryDate);
       const lines=await tx.select().from(journalLinesTable).where(eq(journalLinesTable.journalEntryId,id));
       const [reversal]=await tx.insert(journalEntriesTable).values({
-        entryDate:new Date().toISOString().slice(0,10),description:`Reversal of #${id}`,
+        entryDate,description:`Reversal of #${id}`,
         referenceType:original.referenceType,referenceId:original.referenceId,status:"posted",reversalOfId:id,source:"reversal",createdBy:(req as any).session?.staffId??null,
       }).returning();
       await tx.insert(journalLinesTable).values(lines.map(l=>({journalEntryId:reversal.id,accountId:l.accountId,counterpartyId:l.counterpartyId,description:`Reversal of #${id}`,debit:l.credit,credit:l.debit,taxCode:l.taxCode})));
@@ -116,7 +125,7 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       return reversal;
     });
     res.status(201).json(result);
-  }catch(e){res.status(409).json({error:e instanceof Error?e.message:"Unable to reverse journal"});}
+  }catch(e){res.status(409).json({error:e instanceof Error && e.message === "ACCOUNTING_PERIOD_CLOSED" ? CLOSED_PERIOD_MESSAGE : e instanceof Error ? e.message : "Unable to reverse journal"});}
 });
 
 router.get("/accounting/trial-balance", async(req,res)=>{
@@ -178,25 +187,71 @@ router.post("/accounting/tax-codes", async(req,res)=>{
   res.status(201).json(row);
 });
 
-router.post("/accounting/periods", async(req,res)=>{
-  const {name,startDate,endDate}=req.body;
-  if(!name||!/^\d{4}-\d{2}-\d{2}$/.test(startDate)||!/^\d{4}-\d{2}-\d{2}$/.test(endDate)||startDate>endDate){res.status(400).json({error:"Valid period dates are required"});return;}
-  const [row]=await db.insert(accountingPeriodsTable).values({name,startDate,endDate}).returning();res.status(201).json(row);
+function isCalendarDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000")) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+router.post("/accounting/periods", async (req, res) => {
+  const { name, startDate, endDate } = req.body;
+  if (typeof name !== "string" || !name.trim() ||
+      !isCalendarDate(startDate) || !isCalendarDate(endDate) || startDate > endDate) {
+    res.status(400).json({ error: "Enter a name and a valid start and end date." });
+    return;
+  }
+  const [row] = await db.insert(accountingPeriodsTable)
+    .values({ name: name.trim(), startDate, endDate })
+    .onConflictDoNothing({ target: accountingPeriodsTable.name })
+    .returning();
+  if (!row) {
+    res.status(409).json({ error: "A period with that name already exists." });
+    return;
+  }
+  res.status(201).json(row);
 });
-router.get("/accounting/periods",async(_req,res)=>res.json(await db.select().from(accountingPeriodsTable).orderBy(desc(accountingPeriodsTable.startDate))));
-router.post("/accounting/periods/:id/close",async(req,res)=>{
-  const id=Number(req.params.id);
-  const result=await db.transaction(async tx=>{
-    const [period]=await tx.select().from(accountingPeriodsTable).where(eq(accountingPeriodsTable.id,id));
-    if(!period||period.status==="closed") throw new Error("PERIOD_ALREADY_CLOSED");
-    const unbalancedResult=await tx.execute(sql`SELECT je.id FROM journal_entries je JOIN journal_lines jl ON jl.journal_entry_id=je.id WHERE je.entry_date BETWEEN ${period.startDate} AND ${period.endDate} AND je.status='posted' GROUP BY je.id HAVING ABS(SUM(jl.debit)-SUM(jl.credit)) > 0.005 LIMIT 1`);
-    const unbalanced=(unbalancedResult.rows as any[])[0];
-    if(unbalanced) throw new Error("UNBALANCED_ENTRY");
-    const [closed]=await tx.update(accountingPeriodsTable).set({status:"closed",closedAt:new Date(),closedBy:(req as any).session?.staffId??null}).where(eq(accountingPeriodsTable.id,id)).returning();
-    await audit(tx,"close","accounting_period",id,period,closed,(req as any).session?.staffId);
-    return closed;
+
+router.get("/accounting/periods", async (_req, res) => {
+  res.json(await db.select().from(accountingPeriodsTable).orderBy(desc(accountingPeriodsTable.startDate)));
+});
+
+router.post("/accounting/periods/:id/close", async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id < 1 || id > 2147483647) {
+    res.status(400).json({ error: "Invalid accounting period." });
+    return;
+  }
+
+  const result = await db.transaction(async (tx) => {
+    await lockPeriodClosing(tx);
+    const [period] = await tx.select().from(accountingPeriodsTable).where(eq(accountingPeriodsTable.id, id));
+    if (!period) return { status: 404, body: { error: "Accounting period not found." } };
+    if (period.status === "closed") return { status: 409, body: { error: "Accounting period is already closed." } };
+
+    const invalid = await tx.execute(sql`
+      SELECT entry.id
+      FROM journal_entries entry
+      LEFT JOIN journal_lines line ON line.journal_entry_id = entry.id
+      WHERE entry.entry_date BETWEEN ${period.startDate} AND ${period.endDate}
+        AND entry.status IN ('posted', 'reversed')
+      GROUP BY entry.id
+      HAVING COUNT(line.id) < 2 OR SUM(line.debit) <> SUM(line.credit)
+      ORDER BY entry.id
+      LIMIT 1
+    `);
+    if (invalid.rows.length) {
+      return { status: 409, body: { error: `Journal #${invalid.rows[0].id} must balance and have at least two lines before closing.` } };
+    }
+
+    const actorId = req.session?.staffId;
+    const [closed] = await tx.update(accountingPeriodsTable)
+      .set({ status: "closed", closedAt: new Date(), closedBy: actorId ?? null })
+      .where(eq(accountingPeriodsTable.id, id)).returning();
+    await audit(tx, "close", "accounting_period", id, period, closed, actorId);
+    return { status: 200, body: closed };
   });
-  res.json(result);
+
+  res.status(result.status).json(result.body);
 });
 
 router.post("/accounting/bank-accounts",async(req,res)=>{

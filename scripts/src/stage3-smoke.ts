@@ -4,13 +4,27 @@ import pg from "pg";
 const base=process.env.SMOKE_BASE_URL??"http://127.0.0.1:5001";
 let cookie="";
 async function request<T=any>(path:string,options:RequestInit={}):Promise<T>{const headers:any={"Content-Type":"application/json",...(options.headers??{})};if(cookie)headers.Cookie=cookie;const r=await fetch(base+path,{...options,headers});const set=r.headers.get("set-cookie");if(set)cookie=set.split(";")[0];const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(`${path} ${r.status}: ${JSON.stringify(d)}`);return d as T;}
+function post(path: string, body?: object) {
+  return fetch(base + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", cookie },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+async function expectStatus(response: Response, expected: number, operation: string) {
+  if (response.status !== expected) {
+    throw new Error(`${operation}: expected ${expected}, got ${response.status}: ${await response.text()}`);
+  }
+}
+
 async function main(){
  const email="stage3-admin@completeaccounting.test", password="stage3-ci-password";
  const pool=new pg.Pool({connectionString:process.env.DATABASE_URL});
  const hash=await bcrypt.hash(password,10);
  await pool.query(`INSERT INTO staff (name,email,password_hash,role,is_active) VALUES ('Stage 3 Admin',$1,$2,'admin',true) ON CONFLICT (email) DO UPDATE SET password_hash=EXCLUDED.password_hash,role='admin',is_active=true`,[email,hash]);
  await pool.end();
- await request("/api/auth/login",{method:"POST",body:JSON.stringify({email,password})});
+ const login = await request<{ user: { id: number } }>("/api/auth/login", { method: "POST", body: JSON.stringify({ email, password }) });
  const accounts=await request<any[]>("/api/accounting/accounts");
  const revenue=accounts.find((a:any)=>a.code==="4000"), cash=accounts.find((a:any)=>a.code==="1000");
  if(!revenue||!cash)throw new Error("Default chart of accounts missing");
@@ -93,9 +107,58 @@ async function main(){
  if (Math.abs(completeRange.netProfit - currentRange.netProfit - 70) > 0.005) {
    throw new Error("Periods must reconcile across reversal dates");
  }
- const period=await request<any>("/api/accounting/periods",{method:"POST",body:JSON.stringify({name:`Stage3 Smoke ${Date.now()}`,startDate:today,endDate:today})});
- const closed=await request<any>(`/api/accounting/periods/${period.id}/close`,{method:"POST"});
- if(closed.status!=="closed")throw new Error("Accounting period did not close");
+ const product = await request<{ id: number }>("/api/products", {
+   method: "POST",
+   body: JSON.stringify({ name: "Stage 3 close fixture", price: 20, stockQuantity: 3 }),
+ });
+ const expenseFixture = await request<{ id: number }>("/api/expenses", {
+   method: "POST",
+   body: JSON.stringify({ date: today, amount: 17, description: "Stage 3 source expense" }),
+ });
+ const expensePosting = await request<{ journalEntryId: number }>(`/api/accounting/post-expense/${expenseFixture.id}`, { method: "POST" });
+ await request(`/api/accounting/journals/${expensePosting.journalEntryId}/reverse`, { method: "POST" });
+
+ const periodInput = { name: `Stage 3 close ${Date.now()}`, startDate: today, endDate: today };
+ await expectStatus(await post("/api/accounting/periods", { ...periodInput, startDate: "2000-02-30" }), 400, "Invalid period date");
+ const period = await request<{ id: number }>("/api/accounting/periods", { method: "POST", body: JSON.stringify(periodInput) });
+ await expectStatus(await post("/api/accounting/periods", periodInput), 409, "Duplicate period name");
+ const closePath = `/api/accounting/periods/${period.id}/close`;
+ const [first, second] = await Promise.all([post(closePath), post(closePath)]);
+ if ([first.status, second.status].sort().join(",") !== "200,409") {
+   throw new Error("A period must be closed successfully only once");
+ }
+ const closed = await (first.ok ? first : second).json() as { status: string; closedAt: string | null };
+ if (closed.status !== "closed" || !closed.closedAt) throw new Error("Accounting period did not close");
+
+ const journalInput = {
+   entryDate: today,
+   description: "Stage 3 closed journal",
+   lines: [{ accountId: cash.id, debit: 10 }, { accountId: revenue.id, credit: 10 }],
+ };
+ const before = await request<{ id: number; stockQuantity: number }>(`/api/products/${product.id}`);
+ const expenseCount = (await request<{ expenses: unknown[] }>("/api/expenses")).expenses.length;
+ const blocked = await Promise.all([
+   post("/api/accounting/journals", journalInput),
+   post(`/api/accounting/journals/${journal.id}/reverse`),
+   post("/api/expenses", { date: today, amount: 1, description: "Stage 3 rejected expense" }),
+   post("/api/sales", {
+     staffId: login.user.id,
+     paymentMethod: "cash",
+     items: [{ type: "product", referenceId: product.id, name: "Stage 3 close fixture", quantity: 1, unitPrice: 20 }],
+   }),
+ ]);
+ for (const [index, response] of blocked.entries()) {
+   await expectStatus(response, 409, ["Manual journal", "Reversal", "Expense", "POS sale"][index]);
+   if ((await response.json() as { error?: string }).error !== "Accounting period is closed") {
+     throw new Error("The posting path did not return the period lock error");
+   }
+ }
+ const after = await request<{ stockQuantity: number }>(`/api/products/${product.id}`);
+ if (after.stockQuantity !== before.stockQuantity) throw new Error("Closing a period must prevent POS stock changes");
+ if ((await request<{ expenses: unknown[] }>("/api/expenses")).expenses.length !== expenseCount) throw new Error("Rejected expense was saved");
+ const retry = await request<{ journalEntryId: number }>(`/api/accounting/post-expense/${expenseFixture.id}`, { method: "POST" });
+ if (retry.journalEntryId !== expensePosting.journalEntryId) throw new Error("An expense retry must return its original posting, even after reversal and close");
+
  await request("/api/auth/logout",{method:"POST"});
  console.log("STAGE3_SMOKE_PASS");
 }

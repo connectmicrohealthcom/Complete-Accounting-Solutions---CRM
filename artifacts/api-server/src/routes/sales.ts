@@ -1,7 +1,7 @@
 import { Router, type IRouter } from "express";
 import { eq, and, gte, lte, sql, desc } from "drizzle-orm";
 import { db, salesTable, saleItemsTable, staffTable, clientsTable, clientsTable as ct, servicesTable, productsTable, appointmentsTable } from "@workspace/db";
-import { postSaleTx } from "../services/accounting";
+import { CLOSED_PERIOD_MESSAGE, postSaleTx } from "../services/accounting";
 import {
   CreateSaleBody,
   GetSaleParams,
@@ -181,6 +181,7 @@ router.post("/sales", async (req, res): Promise<void> => {
     res.status(201).json(await buildSaleResponse(result));
   } catch (error) {
     const messages: Record<string, [number, string]> = {
+      ACCOUNTING_PERIOD_CLOSED: [409, CLOSED_PERIOD_MESSAGE],
       STAFF_NOT_ACTIVE: [400, "Staff member is not active"],
       CLIENT_NOT_FOUND: [404, "Client not found"],
       APPOINTMENT_NOT_FOUND: [404, "Appointment not found"],
