@@ -1,22 +1,14 @@
 import { Router, type IRouter } from "express";
 import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import { db, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
-import { assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
+import { assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
+
+import { previewOpeningBalances } from "../services/opening-balances";
 
 const router: IRouter = Router();
 
 function amount(value: unknown) { const n = Number(value); if (!Number.isFinite(n) || n < 0) throw new Error("INVALID_AMOUNT"); return n.toFixed(2); }
 function validateDate(value: unknown) { if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error("INVALID_DATE"); return value; }
-
-function journalAmount(input: unknown) {
-  const value = input ?? "0";
-  const match = (typeof value === "string" || typeof value === "number")
-    ? /^(\d{1,16})(?:\.(\d{1,2}))?$/.exec(String(value).trim())
-    : null;
-  if (!match) throw new Error("INVALID_JOURNAL");
-  const fraction = (match[2] ?? "").padEnd(2, "0");
-  return { decimal: `${match[1]}.${fraction}`, minorUnits: BigInt(match[1] + fraction) };
-}
 
 async function audit(tx: any, action: string, entityType: string, entityId: number | null, beforeData: unknown, afterData: unknown, actorId?: number) {
   await tx.insert(accountingAuditLogTable).values({
@@ -35,6 +27,26 @@ router.post("/accounting/accounts", async (req,res) => {
   if (!/^\d{3,8}$/.test(String(code ?? "")) || !name || !["asset","liability","equity","revenue","expense"].includes(type)) { res.status(400).json({error:"Valid code, name and account type are required"}); return; }
   const [row] = await db.insert(accountsTable).values({code:String(code),name:String(name),type,parentId:parentId ? Number(parentId) : null}).returning();
   res.status(201).json(row);
+});
+
+router.post("/accounting/opening-balances/preview", async (req, res) => {
+  const { csv } = req.body ?? {};
+  if (typeof csv !== "string" || Buffer.byteLength(csv, "utf8") > 48_000) {
+    res.status(400).json({ error: "Provide a CSV of up to 48 KB." });
+    return;
+  }
+
+  const accounts = await db.select({
+    code: accountsTable.code,
+    name: accountsTable.name,
+    isActive: accountsTable.isActive,
+  }).from(accountsTable);
+  try {
+    res.json(previewOpeningBalances(csv, accounts));
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    res.status(400).json({ error: error.message });
+  }
 });
 
 router.get("/accounting/journals", async (req,res) => {
@@ -58,9 +70,9 @@ router.post("/accounting/journals", async (req,res) => {
     const parsed = lines.map((line) => {
       if (!line || typeof line !== "object") throw new Error("INVALID_JOURNAL");
       const accountId = Number(line.accountId);
-      const debit = journalAmount(line.debit);
-      const credit = journalAmount(line.credit);
-      if (!Number.isSafeInteger(accountId) || accountId <= 0 || (debit.minorUnits === 0n) === (credit.minorUnits === 0n)) {
+      const debit = parseLedgerAmount(line.debit);
+      const credit = parseLedgerAmount(line.credit);
+      if (!debit || !credit || !Number.isSafeInteger(accountId) || accountId <= 0 || (debit.minorUnits === 0n) === (credit.minorUnits === 0n)) {
         throw new Error("INVALID_JOURNAL");
       }
       debits += debit.minorUnits;
