@@ -3,6 +3,7 @@ import pg from "pg";
 
 const { Pool } = pg;
 const baseUrl = process.env.SMOKE_BASE_URL ?? "http://127.0.0.1:5001";
+const secondBaseUrl = process.env.SMOKE_SECOND_BASE_URL ?? baseUrl;
 const email = process.env.SMOKE_EMAIL ?? "stage0-admin@completeaccounting.test";
 const password = process.env.SMOKE_PASSWORD ?? "";
 if (!password) throw new Error("SMOKE_PASSWORD not set");
@@ -50,7 +51,7 @@ async function main() {
   const cookie = setCookie.split(";")[0];
 
   const me = await readJson(await expectStatus(
-    fetch(`${baseUrl}/api/auth/me`, { headers: { cookie } }),
+    fetch(`${secondBaseUrl}/api/auth/me`, { headers: { cookie } }),
     200,
     "auth/me",
   ));
@@ -195,7 +196,7 @@ async function main() {
   }
 
   await expectStatus(
-    fetch(`${baseUrl}/api/auth/logout`, { method: "POST", headers: { cookie } }),
+    fetch(`${secondBaseUrl}/api/auth/logout`, { method: "POST", headers: { cookie } }),
     200,
     "logout",
   );

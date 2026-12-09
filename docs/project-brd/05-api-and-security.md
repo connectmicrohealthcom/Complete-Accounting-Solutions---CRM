@@ -21,7 +21,9 @@ Require server-side authorization and confirmation for deleting financial record
 Never commit database URLs, session secrets, API keys, payment gateway secrets, WhatsApp/SMS credentials or real customer passwords.
 
 ## Session
-The current Express session uses server-side session state. The development configuration uses Express MemoryStore. A durable session store is required before production use with multiple instances or restart-sensitive sessions.
+Production and test API processes store Express sessions in PostgreSQL at `cas_private.sessions`. Processes sharing the database and `SESSION_SECRET` can read and invalidate the same session. Local development uses Express MemoryStore.
+
+CAS authenticates application users through Express. Supabase's `anon` and `authenticated` roles require no access to CAS tables or sequences. The Supabase grant migration removes existing and default grants for those roles. Keep new CAS server-only objects inaccessible to Data API roles.
 
 ## Audit
 The target platform needs audit logs for security-sensitive and financial changes, including actor, timestamp, action, entity and relevant before/after values.

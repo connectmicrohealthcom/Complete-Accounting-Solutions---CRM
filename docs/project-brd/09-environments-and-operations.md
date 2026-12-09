@@ -14,6 +14,10 @@ Database: Supabase PostgreSQL.
 
 Actual values remain in platform environment settings/secrets.
 
+For API releases, apply the database schema before starting the API. The schema push provisions `cas_private.sessions` for production and test. Keep `SESSION_SECRET` consistent across API instances and routine deployments. Sessions from the previous in-memory store require a new sign-in at cutover.
+
+Apply `lib/db/migrations/202612100001_restrict_data_api_grants.sql` through Supabase migrations for CAS projects that only use a direct PostgreSQL connection. Its roles are specific to Supabase. The migration removes public-schema table and sequence grants to the two Data API roles and removes their default table and sequence grants for objects created by `postgres` in that schema.
+
 ## Development restore
 Historical handoff procedure:
 pnpm install
