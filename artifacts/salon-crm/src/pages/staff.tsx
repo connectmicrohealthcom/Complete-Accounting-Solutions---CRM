@@ -3,7 +3,7 @@ import { useForm } from "react-hook-form";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link } from "wouter";
 import {
-  useListStaff, getListStaffQueryKey,
+  useListStaff, getListStaffQueryKey, useGetMe,
   useCreateStaff, useUpdateStaff, useDeleteStaff,
 } from "@workspace/api-client-react";
 import { Card, CardContent } from "@/components/ui/card";
@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useToast } from "@/hooks/use-toast";
 import { Plus, Mail, Phone, Edit2, Trash2, ExternalLink, BarChart2 } from "lucide-react";
 import {
   Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription
@@ -71,6 +72,9 @@ export default function Staff() {
   const [deleteDialog, setDeleteDialog] = useState<{ open: boolean; id?: number; name?: string }>({ open: false });
 
   const queryClient = useQueryClient();
+  const { toast } = useToast();
+  const { data: currentUser } = useGetMe();
+  const canManageStaff = currentUser?.role === "admin";
 
   const { data: staffList, isLoading } = useListStaff({
     query: { queryKey: getListStaffQueryKey() }
@@ -121,7 +125,16 @@ export default function Staff() {
     };
 
     if (staffDialog.staff) {
-      updateStaff.mutate({ id: staffDialog.staff.id, data: payload }, { onSuccess: invalidate });
+      updateStaff.mutate({ id: staffDialog.staff.id, data: payload }, {
+        onSuccess: () => {
+          invalidate();
+          if (data.password && staffDialog.staff?.id === currentUser?.id) {
+            toast({ title: "Password changed", description: "Sign in again with your new password." });
+            window.location.assign("/login");
+          }
+        },
+        onError: (error) => toast({ title: "Staff update failed", description: error.message, variant: "destructive" }),
+      });
     } else {
       payload.password = data.password;
       createStaff.mutate({ data: payload }, { onSuccess: invalidate });
@@ -150,10 +163,10 @@ export default function Staff() {
             {staffList ? `${staffList.length} team member${staffList.length !== 1 ? "s" : ""}` : "Manage team members, roles, and performance."}
           </p>
         </div>
-        <Button className="shrink-0 gap-2" onClick={openAdd}>
+        {canManageStaff && <Button className="shrink-0 gap-2" onClick={openAdd}>
           <Plus className="w-4 h-4" />
           New Staff Member
-        </Button>
+        </Button>}
       </div>
 
       {/* Role permission legend */}
@@ -180,7 +193,7 @@ export default function Staff() {
         ) : staffList?.map((staff) => (
           <Card key={staff.id} className="shadow-sm border-border overflow-hidden hover:border-primary/30 transition-colors group relative">
             {/* Action buttons — visible on hover */}
-            <div className="absolute top-2 right-2 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity z-10">
+            {canManageStaff && <div className="absolute top-2 right-2 flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity z-10">
               <Button
                 variant="secondary" size="icon" className="h-7 w-7 bg-card shadow-sm"
                 onClick={() => openEdit(staff as StaffMember)}
@@ -193,7 +206,7 @@ export default function Staff() {
               >
                 <Trash2 className="w-3.5 h-3.5" />
               </Button>
-            </div>
+            </div>}
 
             <div className="h-14 w-full" style={{ backgroundColor: `${staff.color || "#8C7355"}20` }} />
             <CardContent className="p-5 pt-0 flex flex-col items-center text-center relative -mt-7">
@@ -302,7 +315,7 @@ export default function Staff() {
               </div>
               <div className="space-y-2">
                 <Label htmlFor="s-pw">{isEditing ? "New Password (leave blank to keep)" : "Password *"}</Label>
-                <Input id="s-pw" type="password" {...form.register("password", { required: !isEditing })} />
+                <Input id="s-pw" type="password" autoComplete="new-password" minLength={isEditing ? 12 : undefined} {...form.register("password", { required: !isEditing })} />
               </div>
             </div>
 

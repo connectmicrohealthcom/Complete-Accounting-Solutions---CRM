@@ -1,5 +1,11 @@
 # Change Log
 
+## 10 December 2026 — CAS-SEC-002 staff account controls
+
+- Enforce administrator authorization for staff account mutations. Preserve the authenticated directory and schedule routes.
+- Save rotated passwords from the existing Staff Directory editor and reject sessions issued before the rotation. Check current role and active status on protected requests. Users with sessions from an earlier version need to sign in when this change first deploys.
+- Stage 0 smoke covers administrator rotation, a denied staff-management request, rejection of the prior session on a second API instance and sign-in with the new password.
+
 ## 10 December 2026 — CAS-SEC-001 and ISS-007
 
 - Database access hardening adds a version-controlled Supabase grant migration. CAS continues to use its direct PostgreSQL connection.

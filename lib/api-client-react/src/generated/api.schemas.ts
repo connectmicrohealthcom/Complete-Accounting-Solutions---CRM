@@ -85,6 +85,8 @@ export const StaffUpdateRole = {
 export interface StaffUpdate {
   name?: string;
   email?: string;
+  /** @minLength 12 */
+  password?: string;
   phone?: string;
   role?: StaffUpdateRole;
   specialization?: string;
@@ -249,6 +251,7 @@ export const SalePaymentMethod = {
   card: 'card',
   bank_transfer: 'bank_transfer',
   loyalty_points: 'loyalty_points',
+  wallet: 'wallet',
 } as const;
 
 export interface Sale {
@@ -452,6 +455,7 @@ export const SaleInputPaymentMethod = {
   card: 'card',
   bank_transfer: 'bank_transfer',
   loyalty_points: 'loyalty_points',
+  wallet: 'wallet',
 } as const;
 
 export interface SaleInput {

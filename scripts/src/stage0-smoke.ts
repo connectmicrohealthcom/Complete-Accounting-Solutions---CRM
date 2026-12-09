@@ -80,6 +80,7 @@ async function main() {
   const receptionistCookieHeader = receptionistLogin.headers.get("set-cookie");
   if (!receptionistCookieHeader) throw new Error("receptionist login did not return a session cookie");
   const receptionistCookie = receptionistCookieHeader.split(";")[0];
+  const receptionist = await readJson(receptionistLogin);
 
   await expectStatus(
     fetch(`${baseUrl}/api/finance/payment-breakdown`, { headers: { cookie: receptionistCookie } }),
@@ -88,9 +89,32 @@ async function main() {
   );
 
   await expectStatus(
-    fetch(`${baseUrl}/api/auth/logout`, { method: "POST", headers: { cookie: receptionistCookie } }),
+    fetch(`${baseUrl}/api/staff`, { method: "POST", headers: { cookie: receptionistCookie } }),
+    403,
+    "staff account administration requires an administrator",
+  );
+  await expectStatus(
+    fetch(`${baseUrl}/api/staff/${receptionist.user.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", cookie },
+      body: JSON.stringify({ password: "stage0-rotated-fixture-password" }),
+    }),
     200,
-    "receptionist logout",
+    "admin password rotation",
+  );
+  await expectStatus(
+    fetch(`${secondBaseUrl}/api/auth/me`, { headers: { cookie: receptionistCookie } }),
+    401,
+    "password rotation revoked the old session",
+  );
+  await expectStatus(
+    fetch(`${baseUrl}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ email: receptionistEmail, password: "stage0-rotated-fixture-password" }),
+    }),
+    200,
+    "login after password rotation",
   );
 
   const autoGroups = await readJson(await expectStatus(

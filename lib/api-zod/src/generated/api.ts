@@ -123,9 +123,14 @@ export const UpdateStaffParams = zod.object({
   "id": zod.coerce.number()
 })
 
+export const updateStaffBodyPasswordMin = 12;
+
+
+
 export const UpdateStaffBody = zod.object({
   "name": zod.string().optional(),
   "email": zod.string().optional(),
+  "password": zod.string().min(updateStaffBodyPasswordMin).optional(),
   "phone": zod.string().optional(),
   "role": zod.enum(['admin', 'manager', 'receptionist', 'stylist', 'therapist']).optional(),
   "specialization": zod.string().optional(),
