@@ -5,8 +5,8 @@ const OFFSET_MINUTES = Number(process.env.BUSINESS_TIMEZONE_OFFSET_MINUTES ?? "2
 const NOTIFICATION_MODE = process.env.NOTIFICATION_MODE === "mock" ? "mock" : "whatsapp";
 const GRAPH_VERSION = process.env.WHATSAPP_GRAPH_VERSION ?? "v23.0";
 
-function businessNow(): Date {
-  return new Date(Date.now() + (Number.isFinite(OFFSET_MINUTES) ? OFFSET_MINUTES : 240) * 60_000);
+function businessNow(now: Date): Date {
+  return new Date(now.getTime() + (Number.isFinite(OFFSET_MINUTES) ? OFFSET_MINUTES : 240) * 60_000);
 }
 function localDateKey(date: Date): string { return date.toISOString().slice(0, 10); }
 function appointmentUtc(date: string, time: string): Date {
@@ -50,7 +50,7 @@ async function ensureNotification(input: {
 }
 
 async function scheduleAppointmentReminders(now: Date) {
-  const start = localDateKey(businessNow());
+  const start = localDateKey(businessNow(now));
   const endDate = new Date(now.getTime() + 48 * 60 * 60 * 1000);
   const end = localDateKey(new Date(endDate.getTime() + OFFSET_MINUTES * 60_000));
   const appointments = await db.select().from(appointmentsTable).where(and(
@@ -85,7 +85,7 @@ async function scheduleAppointmentReminders(now: Date) {
 }
 
 async function scheduleBirthdayOutreach(now: Date) {
-  const localNow = businessNow();
+  const localNow = businessNow(now);
   const date = localDateKey(localNow);
   const monthDay = date.slice(5);
   const clients = await db.select().from(clientsTable);
@@ -167,8 +167,7 @@ async function processDueNotifications(now: Date) {
   return { sent, failed, due: due.length };
 }
 
-export async function runAutomationCycle() {
-  const now = new Date();
+export async function runAutomationCycle(now = new Date()) {
   await scheduleAppointmentReminders(now);
   await scheduleBirthdayOutreach(now);
   return processDueNotifications(now);

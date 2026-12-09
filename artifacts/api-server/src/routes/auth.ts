@@ -40,8 +40,9 @@ router.post("/auth/login", async (req, res): Promise<void> => {
   });
 });
 
-router.post("/auth/logout", (req, res): void => {
-  (req.session as any).destroy(() => {
+router.post("/auth/logout", (req, res, next): void => {
+  req.session.destroy((error) => {
+    if (error) return next(error);
     res.json({ ok: true });
   });
 });

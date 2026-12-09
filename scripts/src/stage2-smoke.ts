@@ -15,6 +15,8 @@ function localDate(offsetMinutes = 240) {
 
 async function main() {
   const suffix = Date.now();
+  const birthday = localDate();
+  const automationNow = new Date(`${birthday}T10:00:00+04:00`);
   const staff = (await db.insert(staffTable).values({
     name: `Stage2 Staff ${suffix}`, email: `stage2-staff-${suffix}@test.local`, passwordHash: "not-used", role: "stylist", isActive: true,
   }).returning())[0];
@@ -50,15 +52,20 @@ async function main() {
   if (!client) throw new Error("Public booking did not create/find client");
   await db.insert(notificationsTable).values({
     type: "appointment_reminder", appointmentId: booking.appointmentId, clientId: client.id,
-    scheduledFor: new Date(Date.now() - 60_000), provider: "mock",
+    scheduledFor: new Date(automationNow.getTime() - 60_000), provider: "mock",
     payload: { clientName: client.name, phone: client.phone, date: bookingDate, time: "10:00" },
   });
   const birthdayClient = (await db.insert(clientsTable).values({
-    name: `Stage2 Birthday ${suffix}`, phone: `971501${String(suffix).slice(-6)}`, dateOfBirth: localDate(),
+    name: `Stage2 Birthday ${suffix}`, phone: `971501${String(suffix).slice(-6)}`, dateOfBirth: birthday,
   }).returning())[0];
 
-  const automation = await runAutomationCycle();
-  if (automation.sent < 2) throw new Error(`Automation did not send expected mock notifications: ${JSON.stringify(automation)}`);
+  await runAutomationCycle(automationNow);
+  const reminders = await db.select().from(notificationsTable).where(eq(notificationsTable.clientId, client.id));
+  const birthdays = await db.select().from(notificationsTable).where(eq(notificationsTable.clientId, birthdayClient.id));
+  if (!reminders.some((item) => item.type === "appointment_reminder" && item.status === "sent") ||
+      !birthdays.some((item) => item.type === "birthday_outreach" && item.status === "sent")) {
+    throw new Error("Automation did not send both fixture notifications");
+  }
 
   await db.delete(notificationsTable).where(eq(notificationsTable.clientId, birthdayClient.id));
   await db.delete(notificationsTable).where(eq(notificationsTable.clientId, client.id));

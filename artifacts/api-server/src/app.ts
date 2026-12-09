@@ -2,6 +2,8 @@ import express, { type Express } from "express";
 import cors from "cors";
 import pinoHttp from "pino-http";
 import session from "express-session";
+import connectPgSimple from "connect-pg-simple";
+import { pool } from "@workspace/db";
 import router from "./routes";
 import { logger } from "./lib/logger";
 
@@ -10,9 +12,13 @@ const app: Express = express();
 app.set("trust proxy", 1);
 
 const sessionSecret = process.env.SESSION_SECRET;
-if (!sessionSecret && process.env.NODE_ENV === "production") {
+const isProduction = process.env.NODE_ENV === "production";
+if (!sessionSecret && isProduction) {
   throw new Error("SESSION_SECRET must be set in production.");
 }
+
+const usePersistentSessions = isProduction || process.env.NODE_ENV === "test";
+const PgSessionStore = connectPgSimple(session);
 
 app.use(
   pinoHttp({
@@ -50,12 +56,20 @@ app.use(express.urlencoded({ extended: true }));
 app.use(
   session({
     secret: sessionSecret ?? "development-only-secret",
+    store: usePersistentSessions
+      ? new PgSessionStore({
+          pool,
+          schemaName: "cas_private",
+          tableName: "sessions",
+          errorLog: (message, error) => logger.error({ err: error }, message),
+        })
+      : undefined,
     resave: false,
     saveUninitialized: false,
     cookie: {
       httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+      secure: isProduction,
+      sameSite: isProduction ? "none" : "lax",
       maxAge: 7 * 24 * 60 * 60 * 1000,
     },
   })
