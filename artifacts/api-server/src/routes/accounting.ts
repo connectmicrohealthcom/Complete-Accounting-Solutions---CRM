@@ -77,7 +77,7 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
   try{
     const id=Number(req.params.id);
     const result=await db.transaction(async tx=>{
-      const [original]=await tx.select().from(journalEntriesTable).where(eq(journalEntriesTable.id,id));
+      const [original]=await tx.select().from(journalEntriesTable).where(eq(journalEntriesTable.id,id)).for("update");
       if(!original || original.status!=="posted") throw new Error("JOURNAL_NOT_POSTED");
       await assertOpenPeriod(tx, new Date().toISOString().slice(0,10));
       const lines=await tx.select().from(journalLinesTable).where(eq(journalLinesTable.journalEntryId,id));
@@ -97,11 +97,17 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
 router.get("/accounting/trial-balance", async(req,res)=>{
   const {from,to}=req.query as Record<string,string>;
   const rows=await db.execute(sql`
-    SELECT a.id,a.code,a.name,a.type,COALESCE(SUM(jl.debit),0) debit,COALESCE(SUM(jl.credit),0) credit
-    FROM accounts a LEFT JOIN journal_lines jl ON jl.account_id=a.id
-    LEFT JOIN journal_entries je ON je.id=jl.journal_entry_id AND je.status='posted'
-    WHERE (je.id IS NULL OR (je.entry_date >= COALESCE(${from??null}::date,'1900-01-01') AND je.entry_date <= COALESCE(${to??null}::date,'2999-12-31')))
-    GROUP BY a.id ORDER BY a.code
+    SELECT a.id, a.code, a.name, a.type, COALESCE(totals.debit, 0) debit, COALESCE(totals.credit, 0) credit
+    FROM accounts a
+    LEFT JOIN (
+      SELECT jl.account_id, SUM(jl.debit) debit, SUM(jl.credit) credit
+      FROM journal_lines jl JOIN journal_entries je ON je.id = jl.journal_entry_id
+      WHERE je.status IN ('posted', 'reversed')
+        AND je.entry_date >= COALESCE(${from??null}::date, '1900-01-01')
+        AND je.entry_date <= COALESCE(${to??null}::date, '2999-12-31')
+      GROUP BY jl.account_id
+    ) totals ON totals.account_id = a.id
+    ORDER BY a.code
   `);
   const accounts=(rows.rows as any[]).map(r=>({...r,debit:Number(r.debit),credit:Number(r.credit),balance:Number(r.debit)-Number(r.credit)}));
   res.json({accounts,totalDebit:accounts.reduce((s,r)=>s+r.debit,0),totalCredit:accounts.reduce((s,r)=>s+r.credit,0)});
@@ -112,13 +118,15 @@ router.get("/accounting/profit-loss", async(req,res)=>{
   const rows=await db.execute(sql`
     SELECT a.code,a.name,a.type,COALESCE(SUM(jl.credit-jl.debit),0) amount
     FROM accounts a JOIN journal_lines jl ON jl.account_id=a.id JOIN journal_entries je ON je.id=jl.journal_entry_id
-    WHERE je.status='posted' AND a.type IN ('revenue','expense')
+    WHERE je.status IN ('posted', 'reversed') AND a.type IN ('revenue','expense')
       AND je.entry_date >= COALESCE(${from??null}::date,'1900-01-01') AND je.entry_date <= COALESCE(${to??null}::date,'2999-12-31')
     GROUP BY a.id ORDER BY a.code
   `);
   const revenue=(rows.rows as any[]).filter(r=>r.type==="revenue").map(r=>({...r,amount:Number(r.amount)}));
   const expenses=(rows.rows as any[]).filter(r=>r.type==="expense").map(r=>({...r,amount:-Number(r.amount)}));
-  res.json({revenue,expenses,totalRevenue:revenue.reduce((s,r)=>s+r.amount,0),totalExpenses:expenses.reduce((s,r)=>s+r.amount,0),netProfit:revenue.reduce((s,r)=>s+r.amount,0)+expenses.reduce((s,r)=>s+r.amount,0)});
+  const totalRevenue = revenue.reduce((sum, row) => sum + row.amount, 0);
+  const totalExpenses = expenses.reduce((sum, row) => sum + row.amount, 0);
+  res.json({ revenue, expenses, totalRevenue, totalExpenses, netProfit: totalRevenue - totalExpenses });
 });
 
 router.get("/accounting/balance-sheet", async(req,res)=>{
@@ -126,7 +134,7 @@ router.get("/accounting/balance-sheet", async(req,res)=>{
   const rows=await db.execute(sql`
     SELECT a.code,a.name,a.type,COALESCE(SUM(jl.debit-jl.credit),0) balance
     FROM accounts a JOIN journal_lines jl ON jl.account_id=a.id JOIN journal_entries je ON je.id=jl.journal_entry_id
-    WHERE je.status='posted' AND a.type IN ('asset','liability','equity')
+    WHERE je.status IN ('posted', 'reversed') AND a.type IN ('asset','liability','equity')
       AND je.entry_date <= COALESCE(${to??null}::date,'2999-12-31')
     GROUP BY a.id ORDER BY a.code
   `);
