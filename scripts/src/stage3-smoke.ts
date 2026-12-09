@@ -15,6 +15,32 @@ async function main(){
  const revenue=accounts.find((a:any)=>a.code==="4000"), cash=accounts.find((a:any)=>a.code==="1000");
  if(!revenue||!cash)throw new Error("Default chart of accounts missing");
  const today=new Date().toISOString().slice(0,10);
+ const precision = await fetch(`${base}/api/accounting/journals`, {
+   method: "POST",
+   headers: { "Content-Type": "application/json", cookie },
+   body: JSON.stringify({
+     entryDate: today,
+     description: "Invalid sub-cent journal",
+     lines: [
+       { accountId: cash.id, debit: "0.005" },
+       { accountId: cash.id, debit: "0.005" },
+       { accountId: revenue.id, credit: "0.01" },
+     ],
+   }),
+ });
+ if (precision.status !== 400) throw new Error("Manual journals must reject sub-cent line amounts");
+ await request("/api/accounting/journals", {
+   method: "POST",
+   body: JSON.stringify({
+     entryDate: today,
+     description: "Exact decimal journal",
+     lines: [
+       { accountId: cash.id, debit: "0.10" },
+       { accountId: cash.id, debit: "0.20" },
+       { accountId: revenue.id, credit: "0.30" },
+     ],
+   }),
+ });
  const journal=await request<any>("/api/accounting/journals",{method:"POST",body:JSON.stringify({entryDate:today,description:"Stage 3 smoke journal",source:"stage3-smoke",lines:[{accountId:cash.id,debit:100,credit:0},{accountId:revenue.id,debit:0,credit:100}]})});
  const journals=await request<any[]>("/api/accounting/journals?status=posted");
  if(!journals.some((j:any)=>j.entry.id===journal.id))throw new Error("Posted journal not visible");

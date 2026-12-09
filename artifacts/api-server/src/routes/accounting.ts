@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { and, desc, eq, gte, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import { db, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
 import { postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
@@ -7,6 +7,16 @@ const router: IRouter = Router();
 
 function amount(value: unknown) { const n = Number(value); if (!Number.isFinite(n) || n < 0) throw new Error("INVALID_AMOUNT"); return n.toFixed(2); }
 function validateDate(value: unknown) { if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error("INVALID_DATE"); return value; }
+
+function journalAmount(input: unknown) {
+  const value = input ?? "0";
+  const match = (typeof value === "string" || typeof value === "number")
+    ? /^(\d{1,16})(?:\.(\d{1,2}))?$/.exec(String(value).trim())
+    : null;
+  if (!match) throw new Error("INVALID_JOURNAL");
+  const fraction = (match[2] ?? "").padEnd(2, "0");
+  return { decimal: `${match[1]}.${fraction}`, minorUnits: BigInt(match[1] + fraction) };
+}
 
 async function assertOpenPeriod(tx: any, date: string) {
   const [closed] = await tx.select({ id: accountingPeriodsTable.id }).from(accountingPeriodsTable)
@@ -48,20 +58,35 @@ router.post("/accounting/journals", async (req,res) => {
   const { entryDate, description, lines, source="manual" }=req.body;
   try{
     const date=validateDate(entryDate);
-    if(!description || !Array.isArray(lines) || lines.length<2) throw new Error("INVALID_JOURNAL");
-    const parsed=lines.map((l:any)=>({accountId:Number(l.accountId),description:l.description,debit:Number(l.debit??0),credit:Number(l.credit??0),taxCode:l.taxCode??null}));
-    if(parsed.some(l=>!Number.isInteger(l.accountId)||l.debit<0||l.credit<0||(l.debit>0&&l.credit>0)||(l.debit===0&&l.credit===0))) throw new Error("INVALID_JOURNAL");
-    const debit=parsed.reduce((s,l)=>s+l.debit,0), credit=parsed.reduce((s,l)=>s+l.credit,0);
-    if(Math.abs(debit-credit)>0.005 || debit===0) throw new Error("JOURNAL_NOT_BALANCED");
+    if(typeof description !== "string" || !description.trim() || !Array.isArray(lines) || lines.length<2) throw new Error("INVALID_JOURNAL");
+    let debits = 0n;
+    let credits = 0n;
+    const parsed = lines.map((line) => {
+      if (!line || typeof line !== "object") throw new Error("INVALID_JOURNAL");
+      const accountId = Number(line.accountId);
+      const debit = journalAmount(line.debit);
+      const credit = journalAmount(line.credit);
+      if (!Number.isSafeInteger(accountId) || accountId <= 0 || (debit.minorUnits === 0n) === (credit.minorUnits === 0n)) {
+        throw new Error("INVALID_JOURNAL");
+      }
+      debits += debit.minorUnits;
+      credits += credit.minorUnits;
+      return { accountId, description: line.description, debit: debit.decimal, credit: credit.decimal, taxCode: line.taxCode ?? null };
+    });
+    if (debits !== credits) throw new Error("JOURNAL_NOT_BALANCED");
     const result=await db.transaction(async tx=>{
       await assertOpenPeriod(tx,date);
-      const [entry]=await tx.insert(journalEntriesTable).values({entryDate:date,description:String(description),source:String(source),createdBy:(req as any).session?.staffId??null}).returning();
-      await tx.insert(journalLinesTable).values(parsed.map(l=>({...l,journalEntryId:entry.id,debit:amount(l.debit),credit:amount(l.credit)})));
+      const accountIds = [...new Set(parsed.map((line) => line.accountId))];
+      const activeAccounts = await tx.select({ id: accountsTable.id }).from(accountsTable)
+        .where(and(inArray(accountsTable.id, accountIds), eq(accountsTable.isActive, true)));
+      if (activeAccounts.length !== accountIds.length) throw new Error("INVALID_JOURNAL_ACCOUNT");
+      const [entry]=await tx.insert(journalEntriesTable).values({entryDate:date,description:description.trim(),source:String(source),createdBy:(req as any).session?.staffId??null}).returning();
+      await tx.insert(journalLinesTable).values(parsed.map(l=>({...l,journalEntryId:entry.id})));
       await audit(tx,"create","journal_entry",entry.id,null,{entry,lines:parsed},(req as any).session?.staffId);
       return entry;
     });
     res.status(201).json(result);
-  }catch(e){const m=e instanceof Error?e.message:"";const map:any={ACCOUNTING_PERIOD_CLOSED:[409,"Accounting period is closed"],JOURNAL_NOT_BALANCED:[400,"Journal entry must balance debits and credits"],INVALID_JOURNAL:[400,"At least two valid debit/credit lines are required"],INVALID_DATE:[400,"Invalid accounting date"]};if(map[m]){res.status(map[m][0]).json({error:map[m][1]});return;}throw e;}
+  }catch(e){const m=e instanceof Error?e.message:"";const map:any={ACCOUNTING_PERIOD_CLOSED:[409,"Accounting period is closed"],JOURNAL_NOT_BALANCED:[400,"Journal entry must balance debits and credits"],INVALID_JOURNAL:[400,"Enter a description and at least two debit or credit lines with up to two decimal places"],INVALID_JOURNAL_ACCOUNT:[400,"Select an active account for each journal line"],INVALID_DATE:[400,"Invalid accounting date"]};if(map[m]){res.status(map[m][0]).json({error:map[m][1]});return;}throw e;}
 });
 
 router.post("/accounting/post-sale/:id", async(req,res)=>{
