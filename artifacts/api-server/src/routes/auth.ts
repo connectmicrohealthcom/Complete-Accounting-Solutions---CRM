@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { db, staffTable } from "@workspace/db";
 import bcrypt from "bcryptjs";
 import { LoginBody } from "@workspace/api-zod";
+import { accountFingerprint, requireAuth } from "../middleware/auth";
 
 const router: IRouter = Router();
 
@@ -27,8 +28,15 @@ router.post("/auth/login", async (req, res): Promise<void> => {
     return;
   }
 
-  (req.session as any).staffId = staff.id;
-  (req.session as any).role = staff.role;
+  await new Promise<void>((resolve, reject) => {
+    req.session.regenerate((error) => error ? reject(error) : resolve());
+  });
+  req.session.staffId = staff.id;
+  req.session.role = staff.role;
+  req.session.accountFingerprint = accountFingerprint(staff.passwordHash);
+  await new Promise<void>((resolve, reject) => {
+    req.session.save((error) => error ? reject(error) : resolve());
+  });
 
   const { passwordHash: _ph, ...safeStaff } = staff;
   res.json({
@@ -47,8 +55,8 @@ router.post("/auth/logout", (req, res, next): void => {
   });
 });
 
-router.get("/auth/me", async (req, res): Promise<void> => {
-  const staffId = (req.session as any)?.staffId;
+router.get("/auth/me", requireAuth, async (req, res): Promise<void> => {
+  const { staffId } = req.session;
   if (!staffId) {
     res.status(401).json({ error: "Not authenticated" });
     return;

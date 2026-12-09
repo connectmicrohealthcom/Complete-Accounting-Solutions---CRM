@@ -25,6 +25,8 @@ Production and test API processes store Express sessions in PostgreSQL at `cas_p
 
 CAS authenticates application users through Express. Supabase's `anon` and `authenticated` roles require no access to CAS tables or sequences. The Supabase grant migration removes existing and default grants for those roles. Keep new CAS server-only objects inaccessible to Data API roles.
 
+Staff account creation, editing and deletion require administrator access. Administrators can rotate passwords in Staff Directory by editing the account and entering a new password. Protected requests check the current staff role and active status. Changing a password invalidates sessions issued with the old password, including the administrator's own session if they rotate their password.
+
 ## Audit
 The target platform needs audit logs for security-sensitive and financial changes, including actor, timestamp, action, entity and relevant before/after values.
 

@@ -1421,6 +1421,9 @@ components:
           type: string
         email:
           type: string
+        password:
+          type: string
+          minLength: 12
         phone:
           type: string
         role:
@@ -1936,7 +1939,7 @@ components:
           type: number
         paymentMethod:
           type: string
-          enum: [cash, card, bank_transfer, loyalty_points]
+          enum: [cash, card, bank_transfer, loyalty_points, wallet]
         notes:
           type: ["string", "null"]
         createdAt:
@@ -1976,7 +1979,7 @@ components:
           type: number
         paymentMethod:
           type: string
-          enum: [cash, card, bank_transfer, loyalty_points]
+          enum: [cash, card, bank_transfer, loyalty_points, wallet]
         notes:
           type: string
 

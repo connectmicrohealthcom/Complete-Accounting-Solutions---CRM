@@ -10,6 +10,8 @@ import type { StaffUpdateRole } from './staffUpdateRole';
 export interface StaffUpdate {
   name?: string;
   email?: string;
+  /** @minLength 12 */
+  password?: string;
   phone?: string;
   role?: StaffUpdateRole;
   specialization?: string;

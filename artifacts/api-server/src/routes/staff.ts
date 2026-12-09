@@ -10,6 +10,7 @@ import {
   GetStaffScheduleParams, UpdateStaffScheduleParams, UpdateStaffScheduleBody, FetchStaffPerformanceParams,
 } from "@workspace/api-zod";
 import { sql } from "drizzle-orm";
+import { requireRole } from "../middleware/auth";
 
 const router: IRouter = Router();
 
@@ -37,7 +38,7 @@ router.get("/staff", async (_req, res): Promise<void> => {
   res.json(staff.map(formatStaff));
 });
 
-router.post("/staff", async (req, res): Promise<void> => {
+router.post("/staff", requireRole("admin"), async (req, res): Promise<void> => {
   const parsed = CreateStaffBody.safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
   const { password, commissionRate, targetMonthly, ...rest } = parsed.data;
@@ -59,14 +60,20 @@ router.get("/staff/:id", async (req, res): Promise<void> => {
   res.json(formatStaff(staff));
 });
 
-router.patch("/staff/:id", async (req, res): Promise<void> => {
+router.patch("/staff/:id", requireRole("admin"), async (req, res): Promise<void> => {
   const params = UpdateStaffParams.safeParse(req.params);
   if (!params.success) { res.status(400).json({ error: "Invalid id" }); return; }
   const parsed = UpdateStaffBody.safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
-  const { commissionRate: cr, targetMonthly: tm, ...updateRest } = parsed.data;
+  const { password, commissionRate: cr, targetMonthly: tm, ...updateRest } = parsed.data;
+  if (password !== undefined && Buffer.byteLength(password, "utf8") > 72) {
+    res.status(400).json({ error: "Password must be at most 72 UTF-8 bytes" });
+    return;
+  }
+  const passwordHash = password === undefined ? undefined : await bcrypt.hash(password, 10);
   const [staff] = await db.update(staffTable).set({
     ...updateRest,
+    passwordHash,
     ...(cr != null ? { commissionRate: String(cr) } : {}),
     ...(tm != null ? { targetMonthly: String(tm) } : {}),
   }).where(eq(staffTable.id, params.data.id)).returning();
@@ -74,7 +81,7 @@ router.patch("/staff/:id", async (req, res): Promise<void> => {
   res.json(formatStaff(staff));
 });
 
-router.delete("/staff/:id", async (req, res): Promise<void> => {
+router.delete("/staff/:id", requireRole("admin"), async (req, res): Promise<void> => {
   const params = DeleteStaffParams.safeParse(req.params);
   if (!params.success) { res.status(400).json({ error: "Invalid id" }); return; }
   await db.delete(staffTable).where(eq(staffTable.id, params.data.id));

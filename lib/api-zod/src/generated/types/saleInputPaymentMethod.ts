@@ -14,4 +14,5 @@ export const SaleInputPaymentMethod = {
   card: 'card',
   bank_transfer: 'bank_transfer',
   loyalty_points: 'loyalty_points',
+  wallet: 'wallet',
 } as const;
