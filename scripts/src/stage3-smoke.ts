@@ -28,6 +28,32 @@ async function main(){
  const accounts=await request<any[]>("/api/accounting/accounts");
  const revenue=accounts.find((a:any)=>a.code==="4000"), cash=accounts.find((a:any)=>a.code==="1000");
  if(!revenue||!cash)throw new Error("Default chart of accounts missing");
+ const openingPreview = "/api/accounting/opening-balances/preview";
+ const journalCount = (await request<unknown[]>("/api/accounting/journals")).length;
+ const balancedPreview = await post(openingPreview, {
+   csv: '\uFEFFaccount_code,debit,credit\r\n"1000","120.05",\r\n3000,,120.05',
+ });
+ await expectStatus(balancedPreview, 200, "Balanced opening preview");
+ const balanced = await balancedPreview.json() as { balanced: boolean; difference: string; rows: unknown[] };
+ if (!balanced.balanced || balanced.difference !== "0.00" || balanced.rows.length !== 2) {
+   throw new Error("Opening preview did not accept the exact balanced amounts");
+ }
+ const invalidPreview = await post(openingPreview, {
+   csv: "account_code,debit,credit\n1000,120.05,\n1000,1,\n999999,1,\n3000,,120.001",
+ });
+ await expectStatus(invalidPreview, 200, "Opening preview issues");
+ const invalid = await invalidPreview.json() as { balanced: boolean; issues: Array<{ row: number }> };
+ if (invalid.balanced || invalid.issues.map((entry) => entry.row).join(",") !== "3,4,5") {
+   throw new Error("Opening preview did not identify duplicate, unmapped and sub-cent rows");
+ }
+ const unequal = await post(openingPreview, { csv: "account_code,debit,credit\n1000,2.03,\n3000,,1.01" });
+ await expectStatus(unequal, 200, "Unbalanced opening preview");
+ const difference = await unequal.json() as { balanced: boolean; difference: string };
+ if (difference.balanced || difference.difference !== "1.02") throw new Error("Opening preview mismatch must be exact");
+ if ((await request<unknown[]>("/api/accounting/journals")).length !== journalCount) {
+   throw new Error("Opening preview must leave the ledger unchanged");
+ }
+
  const today=new Date().toISOString().slice(0,10);
  const precision = await fetch(`${base}/api/accounting/journals`, {
    method: "POST",

@@ -1,5 +1,11 @@
 # Change Log
 
+## 10 December 2026 — CAS-ACC-004 opening-balance preflight
+
+- Preview a standard CSV against the current chart of accounts. Flag unknown or inactive accounts, duplicate rows, invalid amounts and mismatched totals. The API balances accepted rows in integer minor units.
+- Keep the preview read-only. Posting an opening batch requires approval of the cutover date, accounting basis, and schedules that reconcile the existing ledger, open receivables, payables and stock.
+
+
 ## 10 December 2026 — CAS-ACC-003 period controls and ledger drill-down
 
 - Add a Periods tab for validating date ranges and confirming a close under the existing administrator and manager permissions.

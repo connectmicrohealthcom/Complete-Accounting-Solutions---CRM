@@ -26,6 +26,16 @@ export async function assertOpenPeriod(tx: AccountingTransaction, date: string) 
   if (closed) throw new Error("ACCOUNTING_PERIOD_CLOSED");
 }
 
+export function parseLedgerAmount(input: unknown) {
+  const value = input ?? "0";
+  const match = (typeof value === "string" || typeof value === "number")
+    ? /^(\d{1,16})(?:\.(\d{1,2}))?$/.exec(String(value).trim())
+    : null;
+  if (!match) return null;
+  const fraction = (match[2] ?? "").padEnd(2, "0");
+  return { decimal: `${match[1]}.${fraction}`, minorUnits: BigInt(match[1] + fraction) };
+}
+
 export const DEFAULT_ACCOUNTS = [
   ["1000","Cash","asset"],["1010","Card Clearing","asset"],["1020","Bank","asset"],["1100","Accounts Receivable","asset"],
   ["1200","Inventory","asset"],["2000","Accounts Payable","liability"],["2100","VAT Output","liability"],["2110","VAT Input","asset"],
