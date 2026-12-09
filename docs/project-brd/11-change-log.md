@@ -1,5 +1,12 @@
 # Change Log
 
+## 10 December 2026 — CAS-ACC-001 posted-journal reporting
+
+- Keep the original posting and its offsetting reversal in the ledger reports on their own effective dates, per DEC-023 and DEC-024.
+- Apply the trial-balance date range to journal lines before joining the chart of accounts. Calculate net profit as revenue less expenses.
+- Lock the original journal row during reversal to prevent concurrent duplicate reversals.
+- The Stage 3 smoke covers two concurrent reversal requests, historical profit and balance-sheet results, and an empty trial-balance date range.
+
 ## 10 December 2026 — CAS-SEC-002 staff account controls
 
 - Enforce administrator authorization for staff account mutations. Preserve the authenticated directory and schedule routes.

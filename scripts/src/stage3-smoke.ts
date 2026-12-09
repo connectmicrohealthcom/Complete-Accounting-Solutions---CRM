@@ -22,8 +22,51 @@ async function main(){
  if(Math.abs(tb.totalDebit-tb.totalCredit)>0.005)throw new Error("Trial balance does not balance");
  const pl=await request<any>("/api/accounting/profit-loss");
  if(typeof pl.netProfit!=="number")throw new Error("P&L unavailable");
- const reversed=await request<any>(`/api/accounting/journals/${journal.id}/reverse`,{method:"POST"});
- if(!reversed.id)throw new Error("Journal reversal failed");
+ const expense = accounts.find((a: any) => a.code === "6000");
+ const historicalDate = "2000-01-02";
+ const historical = await request<{ id: number }>("/api/accounting/journals", {
+   method: "POST",
+   body: JSON.stringify({
+     entryDate: historicalDate,
+     description: "Stage 3 historical revenue",
+     lines: [{ accountId: cash.id, debit: 100 }, { accountId: revenue.id, credit: 100 }],
+   }),
+ });
+ await request("/api/accounting/journals", {
+   method: "POST",
+   body: JSON.stringify({
+     entryDate: historicalDate,
+     description: "Stage 3 historical expense",
+     lines: [{ accountId: expense.id, debit: 30 }, { accountId: cash.id, credit: 30 }],
+   }),
+ });
+ const reversalPath = `${base}/api/accounting/journals/${historical.id}/reverse`;
+ const reversals = await Promise.all([
+   fetch(reversalPath, { method: "POST", headers: { cookie } }),
+   fetch(reversalPath, { method: "POST", headers: { cookie } }),
+ ]);
+ if (reversals.map((response) => response.status).sort().join(",") !== "201,409") {
+   throw new Error("A journal must have exactly one successful reversal");
+ }
+
+ const range = `from=${historicalDate}&to=${historicalDate}`;
+ const historicalProfit = await request<{ netProfit: number }>(`/api/accounting/profit-loss?${range}`);
+ if (historicalProfit.netProfit !== 70) throw new Error("Historical profit must subtract expenses and retain the original posting");
+ const historicalBalance = await request<Array<{ code: string; balance: number }>>(`/api/accounting/balance-sheet?to=${historicalDate}`);
+ if (historicalBalance.find((account) => account.code === "1000")?.balance !== 70) {
+   throw new Error("The balance sheet must reflect the journal before its reversal date");
+ }
+ const emptyRange = await request<{ accounts: unknown[]; totalDebit: number; totalCredit: number }>(
+   "/api/accounting/trial-balance?from=1999-01-01&to=1999-01-01",
+ );
+ if (emptyRange.accounts.length !== accounts.length || emptyRange.totalDebit !== 0 || emptyRange.totalCredit !== 0) {
+   throw new Error("The trial balance must include all accounts and apply the date range to every journal line");
+ }
+ const completeRange = await request<{ netProfit: number }>(`/api/accounting/profit-loss?from=${historicalDate}&to=${today}`);
+ const currentRange = await request<{ netProfit: number }>(`/api/accounting/profit-loss?from=${today}&to=${today}`);
+ if (Math.abs(completeRange.netProfit - currentRange.netProfit - 70) > 0.005) {
+   throw new Error("Periods must reconcile across reversal dates");
+ }
  const period=await request<any>("/api/accounting/periods",{method:"POST",body:JSON.stringify({name:`Stage3 Smoke ${Date.now()}`,startDate:today,endDate:today})});
  const closed=await request<any>(`/api/accounting/periods/${period.id}/close`,{method:"POST"});
  if(closed.status!=="closed")throw new Error("Accounting period did not close");
