@@ -1,5 +1,11 @@
 # Change Log
 
+## 10 December 2026 — CAS-ACC-002 manual journals
+
+- Expose the existing manual journal posting workflow on the Accounting page and show reversed journals in journal history.
+- Validate line precision and active accounts before posting. Check balanced amounts in integer minor units before writing entries, lines and audit records in one transaction.
+- Stage 3 smoke verifies exact decimal posting and rejection of sub-cent amounts.
+
 ## 10 December 2026 — CAS-ACC-001 posted-journal reporting
 
 - Keep the original posting and its offsetting reversal in the ledger reports on their own effective dates, per DEC-023 and DEC-024.
