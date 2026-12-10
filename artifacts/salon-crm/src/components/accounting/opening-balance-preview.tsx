@@ -15,10 +15,10 @@ type Preview = {
 };
 
 export function OpeningBalancePreview({
-  request, isAdmin, onLedgerChange,
+  request, canPost, onLedgerChange,
 }: {
   request: <T>(path: string, options?: RequestInit) => Promise<T>;
-  isAdmin: boolean;
+  canPost: boolean;
   onLedgerChange: () => Promise<void>;
 }) {
   const [csv, setCsv] = useState("");
@@ -126,7 +126,7 @@ export function OpeningBalancePreview({
               </tbody>
             </table>
           </div>}
-          {result.balanced && isAdmin && !postOpening.isSuccess && <form className="space-y-3 border-t pt-3" onSubmit={(event) => {
+          {result.balanced && canPost && !postOpening.isSuccess && <form className="space-y-3 border-t pt-3" onSubmit={(event) => {
             event.preventDefault();
             requestKey.current ||= crypto.randomUUID();
             postOpening.mutate();

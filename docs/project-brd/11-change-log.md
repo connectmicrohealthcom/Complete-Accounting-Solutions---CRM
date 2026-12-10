@@ -1,5 +1,11 @@
 # Change Log
 
+## 10 December 2026 — Delegated accounting permissions
+
+- Assign individual finance managers permission to post or reverse documents, post credits, configure VAT, post opening balances, reopen periods, or view audit history. The application checks grants at the API and records changes in Audit Trail.
+- Authorized staff can extend a dated gift card or membership with a reason. Extensions preserve balances and usage data.
+- Existing payment approval stays separately assignable. Other role-based permissions retain their released behavior.
+
 ## 10 December 2026 — Document credits and cash-basis profit and loss
 
 - Post internal credits against unpaid invoices or bills using the original ledger and VAT accounts. Credit posting respects closed periods and payment reservations and records the reason, amount and journal. Credit reversals restore the outstanding balance.

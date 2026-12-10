@@ -438,6 +438,53 @@ async function main(){
  const balances = openedBalances.balances.filter((balance) => balance.journalId === postedOpening.id);
  assert.deepEqual(balances.map((balance) => balance.remaining).sort(), ["10.00", "15.00", "25.00"]);
 
+ const permissionRoute = `/api/accounting/access/staff/${managerRow.rows[0].id}`;
+ const permissionBody = { capability: "view_audit", allowed: true };
+ const managerRequest = (path: string, options?: RequestInit) => fetch(base + path, {
+   ...options, headers: { "Content-Type": "application/json", cookie: managerCookie },
+ });
+ await expectStatus(await managerRequest(permissionRoute, { method: "PUT", body: JSON.stringify(permissionBody) }), 403, "Managers cannot grant accounting access");
+ await request(permissionRoute, { method: "PUT", body: JSON.stringify(permissionBody) });
+ await expectStatus(await managerRequest(auditPath), 200, "Grant audit access to a named manager");
+ await expectStatus(await managerRequest(`/api/accounting/periods/${period.id}/reopen`, {
+   method: "POST", body: JSON.stringify({ reason: "Permission test" }),
+ }), 403, "Audit access does not grant period access");
+ await request(permissionRoute, { method: "PUT", body: JSON.stringify({ ...permissionBody, allowed: false }) });
+ await expectStatus(await managerRequest(auditPath), 403, "Revoke the manager's audit access");
+
+ const expiryClient = await request<{ id: number }>("/api/clients", {
+   method: "POST", body: JSON.stringify({ name: "Stage 3 expiry fixture", phone: "0500000033" }),
+ });
+ const type = await request<{ id: number }>("/api/gift-card-types", {
+   method: "POST", body: JSON.stringify({ name: "Stage 3 gift card", purchaseAmount: 100, creditAmount: 120, validityDays: 30 }),
+ });
+ const gift = await request<{ id: number; expiryDate: string }>("/api/gift-cards", {
+   method: "POST", body: JSON.stringify({ clientId: expiryClient.id, typeId: type.id, paymentMethod: "cash" }),
+ });
+ const plan = await request<{ id: number }>("/api/membership-plans", {
+   method: "POST", body: JSON.stringify({ name: "Stage 3 membership", price: 90, validityDays: 30 }),
+ });
+ const membership = await request<{ id: number; expiryDate: string }>("/api/client-memberships", {
+   method: "POST", body: JSON.stringify({ clientId: expiryClient.id, planId: plan.id, startDate: today, paymentMethod: "cash" }),
+ });
+ const nextExpiry = new Date(Date.now() + 45 * 86_400_000).toISOString().slice(0, 10);
+ const grantExpiry = { capability: "extend_prepaid", allowed: true };
+ for (const [kind, record] of [["gift_card", gift], ["membership", membership]] as const) {
+   const path = `/api/accounting/prepaid/${kind}/${record.id}/extend`;
+   const payload = { previousExpiryDate: record.expiryDate, expiryDate: nextExpiry, reason: "Customer accommodation" };
+   await expectStatus(await managerRequest(path, { method: "POST", body: JSON.stringify(payload) }), 403, "Require prepaid expiry permission");
+   await request(permissionRoute, { method: "PUT", body: JSON.stringify(grantExpiry) });
+   await expectStatus(await post(path, { ...payload, expiryDate: record.expiryDate }), 400, "Require later expiry");
+   await expectStatus(await managerRequest(path, { method: "POST", body: JSON.stringify(payload) }), 200, "Extend an eligible prepaid record");
+   await expectStatus(await post(path, payload), 409, "Reject stale expiry changes");
+   await request(permissionRoute, { method: "PUT", body: JSON.stringify({ ...grantExpiry, allowed: false }) });
+ }
+ const unchanged = await request<Array<{ id: number; remainingBalance: number; expiryDate: string }>>("/api/gift-cards");
+ assert.equal(unchanged.find((card) => card.id === gift.id)?.remainingBalance, 120);
+ assert.equal(unchanged.find((card) => card.id === gift.id)?.expiryDate, nextExpiry);
+ const extendedMemberships = await request<Array<{ id: number; expiryDate: string }>>("/api/memberships/sales");
+ assert.equal(extendedMemberships.find((item) => item.id === membership.id)?.expiryDate, nextExpiry);
+
  await request("/api/auth/logout",{method:"POST"});
  console.log("STAGE3_SMOKE_PASS");
 }

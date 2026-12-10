@@ -1,13 +1,13 @@
 import { Router, type IRouter } from "express";
 import { and, desc, eq, lt, sql } from "drizzle-orm";
 import { accountingAuditLogTable as audit, db, staffTable } from "@workspace/db";
-import { requireRole } from "../middleware/auth";
+import { requireAccountingAccess } from "../services/accounting-access";
 import { isCalendarDate } from "../services/accounting";
 
 const router: IRouter = Router();
 const pageSize = 50;
 
-router.get("/accounting/audit", requireRole("admin"), async (req, res) => {
+router.get("/accounting/audit", requireAccountingAccess("view_audit"), async (req, res) => {
   const { from, to, before } = req.query;
   const cursor = typeof before === "string" && /^\d+$/.test(before) ? Number(before) : null;
   if (!isCalendarDate(from) || !isCalendarDate(to) || from > to ||
@@ -25,6 +25,7 @@ router.get("/accounting/audit", requireRole("admin"), async (req, res) => {
     actorName: staffTable.name,
     createdAt: audit.createdAt,
     reason: sql<string | null>`CASE WHEN ${audit.action} = 'reopen' AND ${audit.entityType} = 'accounting_period'
+      OR ${audit.action} = 'extend_expiry'
       THEN ${audit.afterData}::jsonb ->> 'reason' END`,
   }).from(audit).leftJoin(staffTable, eq(audit.actorId, staffTable.id))
     .where(and(

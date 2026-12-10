@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { useForm } from "react-hook-form";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  useGetMe,
   useListPackages, getListPackagesQueryKey,
   useCreatePackage, useUpdatePackage,
   useListServices, getListServicesQueryKey,
@@ -16,6 +17,7 @@ import {
   useGetGiftCardLiability, getGetGiftCardLiabilityQueryKey,
   useListClients, getListClientsQueryKey,
 } from "@workspace/api-client-react";
+import { PrepaidExpiry, prepaidRequest } from "@/components/accounting/prepaid-expiry";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Card, CardContent, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -227,7 +229,7 @@ function PackagesTab() {
 type MembershipPlanForm = { name: string; description: string; price: string; validityDays: string; loyaltyPointsBonus: string; isActive: boolean; };
 type MembershipPlan = { id: number; name: string; description?: string; price: number; validityDays: number; loyaltyPointsBonus: number; isActive: boolean; services: { serviceId: number; serviceName: string; quantity: number }[]; };
 
-function MembershipsTab() {
+function MembershipsTab({ canExtend }: { canExtend: boolean }) {
   const [subTab, setSubTab] = useState<"plans" | "assign" | "sales">("plans");
   const [planDialog, setPlanDialog] = useState<{ open: boolean; plan?: MembershipPlan }>({ open: false });
   const [includedServices, setIncludedServices] = useState<PackageServiceItem[]>([]);
@@ -492,7 +494,10 @@ function MembershipsTab() {
                       <TableCell>{fmtAmount(row.amountPaid)}</TableCell>
                       <TableCell className="capitalize">{row.paymentMethod.replace("_", " ")}</TableCell>
                       <TableCell className="text-muted-foreground">{fmtDate(row.startDate)}</TableCell>
-                      <TableCell className="text-muted-foreground">{fmtDate(row.expiryDate)}</TableCell>
+                      <TableCell className="text-muted-foreground">{fmtDate(row.expiryDate)}
+                        {canExtend && row.expiryDate && ["active", "expired"].includes(row.status) && <PrepaidExpiry
+                          kind="membership" id={row.id} previousExpiryDate={row.expiryDate} invalidate={[getGetMembershipSalesQueryKey()]} />}
+                      </TableCell>
                       <TableCell><StatusBadge status={row.status} /></TableCell>
                     </TableRow>
                   ))}
@@ -556,7 +561,7 @@ function MembershipsTab() {
 type GiftCardTypeForm = { name: string; purchaseAmount: string; creditAmount: string; validityDays: string; isActive: boolean; };
 type GiftCardType = { id: number; name: string; purchaseAmount: number; creditAmount: number; validityDays?: number | null; isActive: boolean; };
 
-function GiftCardsTab() {
+function GiftCardsTab({ canExtend }: { canExtend: boolean }) {
   const [subTab, setSubTab] = useState<"types" | "sell" | "cards" | "liability">("types");
   const [typeDialog, setTypeDialog] = useState<{ open: boolean; type?: GiftCardType }>({ open: false });
   const [sellClientId, setSellClientId] = useState<string>("");
@@ -792,7 +797,10 @@ function GiftCardsTab() {
                       <TableCell className="text-right text-primary font-medium">{fmtAmount(c.creditAmount)}</TableCell>
                       <TableCell className="text-right">{fmtAmount(c.remainingBalance)}</TableCell>
                       <TableCell className="capitalize">{c.paymentMethod.replace("_", " ")}</TableCell>
-                      <TableCell className="text-muted-foreground">{fmtDate(c.expiryDate)}</TableCell>
+                      <TableCell className="text-muted-foreground">{fmtDate(c.expiryDate)}
+                        {canExtend && c.expiryDate && c.remainingBalance > 0 && ["active", "expired"].includes(c.status) && <PrepaidExpiry
+                          kind="gift_card" id={c.id} previousExpiryDate={c.expiryDate} invalidate={[getListGiftCardsQueryKey(), getGetGiftCardLiabilityQueryKey()]} />}
+                      </TableCell>
                       <TableCell><StatusBadge status={c.status} /></TableCell>
                     </TableRow>
                   ))}
@@ -909,6 +917,13 @@ function GiftCardsTab() {
 // ─── MAIN PAGE ───────────────────────────────────────────────────────────────
 
 export default function Loyalty() {
+  const { data: user } = useGetMe();
+  const access = useQuery({
+    queryKey: ["accounting", "access"],
+    queryFn: () => prepaidRequest<{ capabilities: string[] }>("/api/accounting/access"),
+    enabled: user?.role === "admin" || user?.role === "manager",
+  });
+  const canExtend = access.data?.capabilities.includes("extend_prepaid") ?? false;
   return (
     <div className="space-y-6 animate-in fade-in duration-500">
       <div>
@@ -924,8 +939,8 @@ export default function Loyalty() {
         </TabsList>
 
         <TabsContent value="packages" className="mt-4"><PackagesTab /></TabsContent>
-        <TabsContent value="memberships" className="mt-4"><MembershipsTab /></TabsContent>
-        <TabsContent value="gift-cards" className="mt-4"><GiftCardsTab /></TabsContent>
+        <TabsContent value="memberships" className="mt-4"><MembershipsTab canExtend={canExtend} /></TabsContent>
+        <TabsContent value="gift-cards" className="mt-4"><GiftCardsTab canExtend={canExtend} /></TabsContent>
       </Tabs>
     </div>
   );

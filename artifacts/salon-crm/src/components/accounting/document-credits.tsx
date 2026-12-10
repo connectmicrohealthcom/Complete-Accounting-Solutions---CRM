@@ -6,8 +6,8 @@ import { Input } from "@/components/ui/input";
 type Credit = { id: number; amount: string; vat: string; reason: string; date: string; journalEntryId: number; status: string };
 const today = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dubai" }).format(new Date());
 
-export function DocumentCredits({ id, date, canPost, request, onLedgerChange }: {
-  id: number; date: string; canPost: boolean;
+export function DocumentCredits({ id, date, canPost, canReverse, request, onLedgerChange }: {
+  id: number; date: string; canPost: boolean; canReverse: boolean;
   request: <T>(path: string, options?: RequestInit) => Promise<T>;
   onLedgerChange: () => Promise<void>;
 }) {
@@ -61,7 +61,7 @@ export function DocumentCredits({ id, date, canPost, request, onLedgerChange }: 
           <p>AED {credit.amount} · VAT AED {credit.vat} · {credit.date}{credit.status === "reversed" && " · Reversed"}</p>
           <p className="text-muted-foreground">{credit.reason} · Journal #{credit.journalEntryId}</p>
         </div>
-        {canPost && credit.status === "posted" && (reverseId === credit.id
+        {canReverse && credit.status === "posted" && (reverseId === credit.id
           ? <div className="flex gap-2">
               <Button size="sm" variant="outline" disabled={reverse.isPending} onClick={() => reverse.mutate(credit.journalEntryId)}>Confirm reversal</Button>
               <Button size="sm" variant="ghost" disabled={reverse.isPending} onClick={() => setReverseId(null)}>Cancel</Button>

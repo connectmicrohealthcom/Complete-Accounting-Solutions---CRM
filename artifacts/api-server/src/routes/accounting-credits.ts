@@ -4,7 +4,7 @@ import {
   accountingCreditsTable as credits, accountingDocumentDraftsTable as drafts, accountsTable,
   db, journalEntriesTable as journals, journalLinesTable as lines,
 } from "@workspace/db";
-import { requireRole } from "../middleware/auth";
+import { requireAccountingAccess } from "../services/accounting-access";
 import { assertOpenPeriod, audit, CLOSED_PERIOD_MESSAGE, isCalendarDate, parseLedgerAmount } from "../services/accounting";
 import { lockPaymentSource, openPaymentBalances, PaymentError } from "../services/accounting-payments";
 import { formatMoney } from "../services/document-vat";
@@ -26,7 +26,7 @@ router.get(path, async (req, res) => {
   res.json(rows);
 });
 
-router.post(path, requireRole("admin"), async (req, res) => {
+router.post(path, requireAccountingAccess("post_credits"), async (req, res) => {
   const id = documentId(req.params.id);
   const { date, requestKey } = req.body ?? {};
   const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";

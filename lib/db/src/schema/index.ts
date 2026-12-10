@@ -18,3 +18,4 @@ export * from "./sessions";
 export * from "./accounting-payments";
 export * from "./accounting-documents";
 export * from "./accounting-credits";
+export * from "./accounting-access";

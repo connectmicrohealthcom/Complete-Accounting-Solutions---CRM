@@ -3,6 +3,7 @@ import { and, desc, eq, getTableColumns, inArray } from "drizzle-orm";
 import { accountingDocumentDraftsTable as drafts, accountsTable, journalEntriesTable, journalLinesTable, taxCodesTable, db } from "@workspace/db";
 import { assertOpenPeriod, audit, CLOSED_PERIOD_MESSAGE, ensureDefaultAccounts, isCalendarDate, parseLedgerAmount, type AccountingTransaction } from "../services/accounting";
 
+import { requireAccountingAccess } from "../services/accounting-access";
 import { calculateDocumentVat, formatMoney, moneyLimit, parseTaxRate } from "../services/document-vat";
 
 const router: IRouter = Router();
@@ -130,13 +131,9 @@ router.put(`${path}/:id`, async (req, res) => {
   res.status(result.status).json(result.body);
 });
 
-router.post(`${path}/:id/post`, async (req, res) => {
+router.post(`${path}/:id/post`, requireAccountingAccess("post_documents"), async (req, res) => {
   const id = Number(req.params.id);
   const { version, ledgerAccountId } = req.body ?? {};
-  if (req.session.role !== "admin") {
-    res.status(403).json({ error: "An administrator must post this document." });
-    return;
-  }
   if (!validId(id) || !validId(version) || !validId(ledgerAccountId)) {
     res.status(400).json({ error: "Select the destination account and post the current revision." });
     return;

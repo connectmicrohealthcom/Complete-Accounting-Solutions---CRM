@@ -4,6 +4,7 @@ import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import { db, accountingCreditsTable, accountingPaymentsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
 import { audit, isCalendarDate, assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
+import { hasAccountingAccess, requireAccountingAccess } from "../services/accounting-access";
 import { parseTaxRate } from "../services/document-vat";
 import { previewOpeningBalances } from "../services/opening-balances";
 
@@ -52,11 +53,7 @@ router.post("/accounting/opening-balances/preview", async (req, res) => {
   }
 });
 
-router.post("/accounting/opening-balances/post", async (req, res) => {
-  if (req.session.role !== "admin") {
-    res.status(403).json({ error: "An administrator must post opening balances." });
-    return;
-  }
+router.post("/accounting/opening-balances/post", requireAccountingAccess("opening_balances"), async (req, res) => {
   const { csv, entryDate, confirmed, requestKey } = req.body ?? {};
   if (typeof csv !== "string" || Buffer.byteLength(csv, "utf8") > 48_000 ||
       !isCalendarDate(entryDate) || confirmed !== true || typeof requestKey !== "string" ||
@@ -205,7 +202,7 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
         await lockPaymentSource(tx, payment.sourceLineId);
         linkedPayment = payment;
       } else if (original.referenceType === "accounting_credit") {
-        if (req.session.role !== "admin") throw new PaymentError("An administrator must reverse this credit.", 403);
+        if (!await hasAccountingAccess(tx, req, "reverse_documents")) throw new PaymentError("You do not have credit reversal permission.", 403);
         const [credit] = await tx.select().from(accountingCreditsTable).where(eq(accountingCreditsTable.journalEntryId, id));
         if (!credit) throw new PaymentError("Only the original credit journal can be reversed.");
         await lockPaymentSource(tx, credit.sourceLineId);
@@ -215,8 +212,11 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
           .orderBy(desc(accountingCreditsTable.id)).limit(1);
         if (latest?.id !== credit.id) throw new PaymentError("Reverse the more recent credits before reversing this one.");
       } else {
-        if ((original.referenceType === "accounting_document" || original.referenceType === "opening_balance") && req.session.role !== "admin") {
-          throw new PaymentError("An administrator must reverse this journal.", 403);
+        if (original.referenceType === "accounting_document" && !await hasAccountingAccess(tx, req, "reverse_documents")) {
+          throw new PaymentError("You do not have document reversal permission.", 403);
+        }
+        if (original.referenceType === "opening_balance" && req.session.role !== "admin") {
+          throw new PaymentError("An administrator must reverse an opening balance journal.", 403);
         }
         await guardPaymentJournalReversal(tx, id);
       }
@@ -301,11 +301,7 @@ router.get("/accounting/tax-codes", async(_req,res)=>{
   res.json(await db.select().from(taxCodesTable).orderBy(taxCodesTable.code));
 });
 
-router.post("/accounting/tax-codes", async (req, res) => {
-  if (req.session.role !== "admin") {
-    res.status(403).json({ error: "An administrator must configure VAT codes." });
-    return;
-  }
+router.post("/accounting/tax-codes", requireAccountingAccess("manage_vat"), async (req, res) => {
   const { code, name, rate, outputAccountId, inputAccountId } = req.body ?? {};
   if (typeof code !== "string" || !/^[A-Z0-9_]{1,20}$/.test(code) || typeof name !== "string" ||
       !name.trim() || name.length > 80 || typeof rate !== "string" || parseTaxRate(rate) === null ||
@@ -390,11 +386,7 @@ router.post("/accounting/periods/:id/close", async (req, res) => {
   res.status(result.status).json(result.body);
 });
 
-router.post("/accounting/periods/:id/reopen", async (req, res) => {
-  if (req.session.role !== "admin") {
-    res.status(403).json({ error: "An administrator must reopen this accounting period." });
-    return;
-  }
+router.post("/accounting/periods/:id/reopen", requireAccountingAccess("reopen_periods"), async (req, res) => {
   const id = bankId(req.params.id);
   const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
   if (!id || !reason || reason.length > 240) {
