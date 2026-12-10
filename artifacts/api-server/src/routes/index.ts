@@ -22,6 +22,7 @@ import accountingStaffPayablesRouter from "./accounting-staff-payables";
 import accountingCashReportRouter from "./accounting-cash-report";
 import accountingCardSettlementRouter from "./accounting-card-settlement";
 import accountingPrepaidRouter from "./accounting-prepaid";
+import accountingPrepaidLedgerRouter from "./accounting-prepaid-ledger";
 import accountingDocumentsRouter from "./accounting-documents";
 import accountingCreditsRouter from "./accounting-credits";
 import accountingPaymentsRouter from "./accounting-payments";
@@ -63,6 +64,7 @@ router.use(accountingStaffPayablesRouter);
 router.use(accountingCashReportRouter);
 router.use(accountingCardSettlementRouter);
 router.use(accountingPrepaidRouter);
+router.use(accountingPrepaidLedgerRouter);
 router.use(accountingRouter);
 
 export default router;

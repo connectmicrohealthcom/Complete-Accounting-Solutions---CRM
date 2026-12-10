@@ -615,6 +615,42 @@ async function main(){
  const expenseAfterStaffReversal = await request<{ totalExpenses: number }>(staffRates);
  assert.equal(expenseAfterStaffReversal.totalExpenses, expenseBeforePayout.totalExpenses);
 
+ const prepaidRoute = "/api/accounting/prepaid-ledger";
+ const dateBefore = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+ const prepaidInput = {
+   kind: "package", reference: "test-package-31", customerName: "Test prepaid customer", amount: "100.00",
+   date: dateBefore(7), expiryDate: dateBefore(1), fundsAccountId: cash.id, confirmed: true,
+ };
+ const duplicateReceipt = await Promise.all([post(prepaidRoute, prepaidInput), post(prepaidRoute, prepaidInput)]);
+ assert.deepEqual(duplicateReceipt.map((item) => item.status).sort(), [200, 201]);
+ const receipt = await duplicateReceipt[0].json() as { id: number };
+ await expectStatus(await post(prepaidRoute, { ...prepaidInput, amount: "110.00" }), 409, "Protect unique prepaid references");
+ const movementPath = `${prepaidRoute}/${receipt.id}/movements`;
+ const usageInput = {
+   date: dateBefore(2), amount: "40.00", movement: "use", accountId: revenue.id,
+   reason: "Test service provided", confirmed: true, requestKey: randomUUID(),
+ };
+ await expectStatus(await post(movementPath, { ...usageInput, date: auditDate }), 409, "Prevent use after expiry");
+ await expectStatus(await post(movementPath, usageInput), 201, "Recognize part of the prepaid service");
+ await expectStatus(await post(movementPath, {
+   ...usageInput, movement: "refund", date: auditDate, amount: "25.00", accountId: cash.id, requestKey: randomUUID(),
+ }), 201, "Record a partial prepaid refund");
+ await expectStatus(await post(movementPath, {
+   ...usageInput, movement: "expiry", date: auditDate, amount: "36.00", requestKey: randomUUID(),
+ }), 409, "Prevent reducing the prepaid liability below zero");
+ await expectStatus(await post(movementPath, {
+   ...usageInput, movement: "expiry", date: auditDate, amount: "35.00", requestKey: randomUUID(),
+ }), 201, "Record expiry of the remaining prepaid amount");
+ const prepaidStatus = await request<{ balances: Array<{ id: number; remaining: string; journalEntryId: number }> }>(prepaidRoute);
+ const prepaidBalance = prepaidStatus.balances.find((item) => item.id === receipt.id)!;
+ assert.equal(prepaidBalance.remaining, "0.00");
+ await expectStatus(await post(`/api/accounting/journals/${prepaidBalance.journalEntryId}/reverse`), 409, "Protect prepaid receipt with activity");
+ const movements = await request<Array<{ movement: string; journalEntryId: number }>>(movementPath);
+ const expired = movements.find((row) => row.movement === "expiry")!;
+ await expectStatus(await post(`/api/accounting/journals/${expired.journalEntryId}/reverse`), 201, "Reverse an expiry");
+ const prepaidRestored = await request<typeof prepaidStatus>(prepaidRoute);
+ assert.equal(prepaidRestored.balances.find((item) => item.id === receipt.id)?.remaining, "35.00");
+
  await request("/api/auth/logout",{method:"POST"});
  console.log("STAGE3_SMOKE_PASS");
 }

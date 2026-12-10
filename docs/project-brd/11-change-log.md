@@ -1,5 +1,11 @@
 # Change Log
 
+## 10 December 2026 — Prepaid liability ledger
+
+- Record confirmed cash or bank receipts for booking deposits, gift cards, wallet credits, packages and memberships against their liability accounts.
+- Post reviewed use, refunds and expiry against the existing balance. The selected account records the approved destination, with no assumed treatment for expiry.
+- Unique references, transactional balance checks and reversal guards prevent duplicate receipts or overuse. The prepaid ledger records these movements manually while the salon workflow links and live VAT treatment are pending.
+
 ## 10 December 2026 — Staff payables and salary settlement
 
 - Record a confirmed cash or bank tip from an existing tip record, and book an approved commission for an employee and pay period.

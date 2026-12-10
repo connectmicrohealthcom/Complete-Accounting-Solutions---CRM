@@ -40,6 +40,7 @@ export const DEFAULT_ACCOUNTS = [
   ["1000","Cash","asset"],["1010","Card Clearing","asset"],["1020","Bank","asset"],["1100","Accounts Receivable","asset"],
   ["1200","Inventory","asset"],["2000","Accounts Payable","liability"],["2100","VAT Output","liability"],["2110","VAT Input","asset"],
   ["2200","Gift Card Liability","liability"],["2300","Client Wallet Liability","liability"],["2400","Customer Advances","liability"],
+  ["2410","Packages Payable","liability"],["2420","Memberships Payable","liability"],
   ["2500","Staff Tips Payable","liability"],["2510","Staff Commissions Payable","liability"],
   ["3000","Owner Equity","equity"],["3100","Retained Earnings","equity"],["4000","Sales Revenue","revenue"],
   ["4100","Other Revenue","revenue"],["5000","Cost of Goods Sold","expense"],["6000","Operating Expense","expense"],

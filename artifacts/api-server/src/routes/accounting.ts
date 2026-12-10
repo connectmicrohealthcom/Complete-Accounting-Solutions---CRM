@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Router, type IRouter } from "express";
 import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
-import { db, accountingCardSettlementLinesTable, accountingCreditsTable, accountingPaymentBatchesTable, accountingPaymentsTable, accountingRefundsTable, accountingStaffPayablesTable, accountingStaffPayoutsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable, staffTable, wagePaymentsTable } from "@workspace/db";
+import { db, accountingCardSettlementLinesTable, accountingCreditsTable, accountingPaymentBatchesTable, accountingPaymentsTable, accountingPrepaidBalancesTable, accountingPrepaidMovementsTable, accountingRefundsTable, accountingStaffPayablesTable, accountingStaffPayoutsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable, staffTable, wagePaymentsTable } from "@workspace/db";
 import { audit, isCalendarDate, assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
 import { hasAccountingAccess, requireAccountingAccess } from "../services/accounting-access";
@@ -219,6 +219,25 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
           staffPayout = payout;
         }
       }
+      if (original.referenceType === "accounting_prepaid_balance" || original.referenceType === "accounting_prepaid_movement") {
+        if (!await hasAccountingAccess(tx, req, "manage_prepaid_balances")) throw new PaymentError("You do not have prepaid ledger permission.", 403);
+        if (original.referenceType === "accounting_prepaid_balance") {
+          const [balance] = await tx.select({ id: accountingPrepaidBalancesTable.id }).from(accountingPrepaidBalancesTable)
+            .where(eq(accountingPrepaidBalancesTable.journalEntryId, id));
+          if (!balance) throw new PaymentError("Only the original prepaid journal can be reversed.");
+          const [movement] = await tx.select({ id: accountingPrepaidMovementsTable.id }).from(accountingPrepaidMovementsTable)
+            .innerJoin(journalEntriesTable, eq(journalEntriesTable.id, accountingPrepaidMovementsTable.journalEntryId))
+            .where(and(eq(accountingPrepaidMovementsTable.balanceId, balance.id), eq(journalEntriesTable.status, "posted"))).limit(1);
+          if (movement) throw new PaymentError("Reverse the related prepaid changes before reversing the receipt.");
+        } else {
+          const [balance] = await tx.select({ journalId: accountingPrepaidBalancesTable.journalEntryId }).from(accountingPrepaidBalancesTable)
+            .innerJoin(accountingPrepaidMovementsTable, eq(accountingPrepaidMovementsTable.balanceId, accountingPrepaidBalancesTable.id))
+            .where(eq(accountingPrepaidMovementsTable.journalEntryId, id));
+          if (!balance) throw new PaymentError("Only the original prepaid change can be reversed.");
+          await tx.select({ id: journalEntriesTable.id }).from(journalEntriesTable)
+            .where(eq(journalEntriesTable.id, balance.journalId)).for("update");
+        }
+      }
       let linkedBatchId: number | undefined;
       let linkedPayment: typeof accountingPaymentsTable.$inferSelect | undefined;
       if (original.referenceType === "accounting_payment") {
@@ -284,7 +303,7 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       `);
       if (matched.rows.length) throw new PaymentError("Remove the bank match before reversing this journal.");
       const now = new Date();
-      const entryDate = ["accounting_credit", "accounting_refund", "accounting_card_settlement", "accounting_staff_payable", "accounting_staff_payout"].includes(original.referenceType ?? "")
+      const entryDate = ["accounting_credit", "accounting_refund", "accounting_card_settlement", "accounting_staff_payable", "accounting_staff_payout", "accounting_prepaid_balance", "accounting_prepaid_movement"].includes(original.referenceType ?? "")
         ? new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dubai" }).format(now)
         : now.toISOString().slice(0, 10);
       await assertOpenPeriod(tx, entryDate);

@@ -11,6 +11,7 @@ const settings = [
   ["extend_prepaid", "Extend gift card and membership expiry"],
   ["settle_card_payouts", "Confirm card payouts"],
   ["manage_staff_payables", "Record and settle staff payables"],
+  ["manage_prepaid_balances", "Post prepaid balances and changes"],
 ] as const;
 type Capability = (typeof settings)[number][0];
 
