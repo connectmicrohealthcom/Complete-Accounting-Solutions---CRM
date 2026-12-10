@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
 import { Router, type IRouter } from "express";
 import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
-import { db, accountingCreditsTable, accountingPaymentsTable, accountingRefundsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
+import { db, accountingCreditsTable, accountingPaymentBatchesTable, accountingPaymentsTable, accountingRefundsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
 import { audit, isCalendarDate, assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
 import { hasAccountingAccess, requireAccountingAccess } from "../services/accounting-access";
 import { parseTaxRate } from "../services/document-vat";
 import { previewOpeningBalances } from "../services/opening-balances";
 
-import { canApprovePayment, guardPaymentJournalReversal, lockPaymentSource, openPaymentBalances, PaymentError, rejectLegacyControlAllocation } from "../services/accounting-payments";
+import { canApprovePayment, guardPaymentJournalReversal, lockPaymentSource, lockPaymentSources, openPaymentBalances, PaymentError, rejectLegacyControlAllocation } from "../services/accounting-payments";
 
 const router: IRouter = Router();
 
@@ -193,6 +193,7 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       const [original]=await tx.select().from(journalEntriesTable).where(eq(journalEntriesTable.id,id)).for("update");
       if(!original || original.status!=="posted") throw new Error("JOURNAL_NOT_POSTED");
       const actor = req.session.staffId!;
+      let linkedBatchId: number | undefined;
       let linkedPayment: typeof accountingPaymentsTable.$inferSelect | undefined;
       if (original.referenceType === "accounting_payment") {
         const [payment] = await tx.select().from(accountingPaymentsTable)
@@ -205,6 +206,21 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
           .where(and(eq(accountingRefundsTable.paymentId, payment.id), eq(journalEntriesTable.status, "posted"))).limit(1);
         if (refund) throw new PaymentError("Reverse the recorded refunds before reversing this payment.");
         linkedPayment = payment;
+      } else if (original.referenceType === "accounting_payment_batch") {
+        if (!await canApprovePayment(tx, actor, req.session.role)) throw new PaymentError("You do not have payment approval permission.", 403);
+        const [batch] = await tx.select({ id: accountingPaymentBatchesTable.id }).from(accountingPaymentBatchesTable)
+          .where(eq(accountingPaymentBatchesTable.postingId, id));
+        if (!batch) throw new PaymentError("Only the original split payment journal can be reversed.");
+        const allocations = await tx.select().from(accountingPaymentsTable).where(eq(accountingPaymentsTable.batchId, batch.id));
+        if (!allocations.length || allocations.some((item) => item.status !== "approved")) {
+          throw new PaymentError("Only approved split payments can be reversed.");
+        }
+        await lockPaymentSources(tx, allocations.map((item) => item.sourceLineId));
+        const [refund] = await tx.select({ id: accountingRefundsTable.id }).from(accountingRefundsTable)
+          .innerJoin(journalEntriesTable, eq(journalEntriesTable.id, accountingRefundsTable.journalEntryId))
+          .where(and(inArray(accountingRefundsTable.paymentId, allocations.map((item) => item.id)), eq(journalEntriesTable.status, "posted"))).limit(1);
+        if (refund) throw new PaymentError("Reverse the recorded refunds before reversing this payment.");
+        linkedBatchId = batch.id;
       } else if (original.referenceType === "accounting_refund") {
         if (!await canApprovePayment(tx, actor, req.session.role)) throw new PaymentError("You do not have refund reversal permission.", 403);
         const [record] = await tx.select({ refund: accountingRefundsTable, sourceLineId: accountingPaymentsTable.sourceLineId })
@@ -257,6 +273,10 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
         const [updated] = await tx.update(accountingPaymentsTable).set({ status: "reversed" })
           .where(eq(accountingPaymentsTable.id, linkedPayment.id)).returning();
         await audit(tx, "reverse", "accounting_payment", linkedPayment.id, linkedPayment, updated, actor);
+      }
+      if (linkedBatchId !== undefined) {
+        await tx.update(accountingPaymentsTable).set({ status: "reversed" }).where(eq(accountingPaymentsTable.batchId, linkedBatchId));
+        await audit(tx, "reverse", "accounting_payment_batch", linkedBatchId, { status: "approved" }, { status: "reversed" }, actor);
       }
       await audit(tx,"reverse","journal_entry",id,original,reversal,(req as any).session?.staffId);
       return reversal;

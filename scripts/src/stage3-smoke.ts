@@ -204,6 +204,38 @@ async function main(){
  const afterReversal = await request<typeof balancesBeforeCredit>(paymentRoute);
  assert.equal(afterReversal.balances.find((balance) => balance.id === source.id)?.remaining, "105.00");
 
+ const secondInvoice = await request<TaxDocument>(`${draftsPath}/${invoice.id}/post`, {
+   method: "POST", body: JSON.stringify({ version: 2, ledgerAccountId: revenue.id }),
+ });
+ const splitBalances = await request<typeof balancesBeforeCredit>(paymentRoute);
+ const secondSource = splitBalances.balances.find((balance) => balance.journalId === secondInvoice.journalEntryId)!;
+ const splitPayload = {
+   requestKey: randomUUID(), confirmed: true, paymentDate: today, fundsAccountId: cash.id,
+   allocations: [{ sourceLineId: source.id, amount: "21.00" }, { sourceLineId: secondSource.id, amount: "5.00" }],
+ };
+ const splitPath = "/api/accounting/payment-batches";
+ const [splitRecorded, splitRetry] = await Promise.all([post(splitPath, splitPayload), post(splitPath, splitPayload)]);
+ assert.deepEqual([splitRecorded.status, splitRetry.status].sort(), [200, 201]);
+ const split = await splitRecorded.json() as { id: number };
+ type History = Array<{ payment: { id: number; batchId: number; postingId: number | null; status: string } }>;
+ const pendingSplit = (await request<{ history: History }>(paymentRoute)).history.filter(({ payment }) => payment.batchId === split.id);
+ assert.equal(pendingSplit.length, 2);
+ await expectStatus(await post(`${paymentRoute}/${pendingSplit[0].payment.id}/approve`), 409, "Prevent approval of one allocation separately");
+ const splitApproved = await post(`${splitPath}/${split.id}/approve`);
+ await expectStatus(splitApproved, 200, "Approve split payment atomically");
+ const splitJournal = (await splitApproved.json() as { postingId: number }).postingId;
+ const journalsWithSplits = await request<typeof documentJournals>("/api/accounting/journals");
+ const shared = journalsWithSplits.find(({ entry }) => entry.id === splitJournal)!;
+ assert.equal(shared.lines.filter((line) => line.accountId === cash.id).length, 1);
+ assert.equal(shared.lines.find((line) => line.accountId === cash.id)?.debit, "26.00");
+ assert.equal(shared.lines.length, 3);
+ const cashAfterSplit = await request<{ totalRevenue: number }>(cashReport);
+ assert.equal(Math.round((cashAfterSplit.totalRevenue - beforeCash.totalRevenue) * 100), 2500);
+ await expectStatus(await post(`/api/accounting/journals/${splitJournal}/reverse`), 201, "Reverse the split as one payment");
+ const reversedSplit = (await request<{ history: History }>(paymentRoute)).history.filter(({ payment }) => payment.batchId === split.id);
+ assert.ok(reversedSplit.every(({ payment }) => payment.status === "reversed"));
+ await expectStatus(await post(`/api/accounting/journals/${secondInvoice.journalEntryId}/reverse`), 201, "Reverse the second test invoice");
+
  // Restore the ledger amounts expected by later regression checks.
  for (const id of [postedInvoices[0].journalEntryId, billJournal]) {
    await expectStatus(await post(`/api/accounting/journals/${id}/reverse`, { entryDate: today }), 201, "Reverse a posted document");

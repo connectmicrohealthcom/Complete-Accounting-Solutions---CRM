@@ -33,7 +33,12 @@ export type OpenPaymentBalance = {
   available: string;
 };
 
-export async function openPaymentBalances(reader: Reader, lineId?: number) {
+export async function openPaymentBalances(reader: Reader, lineId?: number | number[]) {
+  if (Array.isArray(lineId) && lineId.length === 0) return [];
+  const single = typeof lineId === "number";
+  const sourceFilter = single ? sql`AND line.id = ${lineId}` : lineId
+    ? sql`AND line.id IN (${sql.join(lineId.map((id) => sql`${id}`), sql`, `)})`
+    : sql``;
   const result = await reader.execute<OpenPaymentBalance>(sql`
     WITH balances AS (
       SELECT line.id, entry.id AS "journalId", entry.entry_date::text AS date,
@@ -63,13 +68,14 @@ export async function openPaymentBalances(reader: Reader, lineId?: number) {
       ) credit ON true
       WHERE entry.status = 'posted' AND entry.reversal_of_id IS NULL
         AND entry.reference_type IS DISTINCT FROM 'accounting_payment'
+        AND entry.reference_type IS DISTINCT FROM 'accounting_payment_batch'
         AND account.is_active AND account.code IN ('1100', '2000')
         AND NOT EXISTS (SELECT 1 FROM payment_allocations a WHERE a.journal_line_id = line.id)
-        ${lineId === undefined ? sql`` : sql`AND line.id = ${lineId}`}
+        ${sourceFilter}
     )
     SELECT *, original - approved - credited AS remaining, original - approved - credited - pending AS available
     FROM balances WHERE original > 0
-      ${lineId === undefined ? sql`AND original > approved + credited` : sql``}
+      ${single ? sql`` : sql`AND original > approved + credited`}
     ORDER BY date, id
   `);
   return result.rows;
@@ -115,4 +121,15 @@ export async function rejectLegacyControlAllocation(reader: Reader, journalLineI
   if (line?.code === "1100" || line?.code === "2000") {
     throw new PaymentError("Use the Payments tab to settle receivable or payable balances.");
   }
+}
+
+export async function lockPaymentSources(tx: AccountingTransaction, sourceIds: number[]) {
+  await tx.execute(sql`
+    SELECT entry.id FROM journal_entries entry
+    WHERE EXISTS (
+      SELECT 1 FROM journal_lines line
+      WHERE line.journal_entry_id = entry.id AND line.id IN (${sql.join(sourceIds.map((id) => sql`${id}`), sql`, `)})
+    )
+    ORDER BY entry.id FOR UPDATE OF entry
+  `);
 }

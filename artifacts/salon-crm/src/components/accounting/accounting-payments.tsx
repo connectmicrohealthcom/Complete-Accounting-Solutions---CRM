@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
+import { SplitPaymentForm } from "./split-payment-form";
 import { PaymentRefunds } from "./payment-refunds";
 import {
   AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -15,7 +16,7 @@ type Workspace = {
   balances: Array<{ id: number; journalId: number; date: string; description: string; accountCode: "1100" | "2000"; original: string; remaining: string; pending: string; available: string }>;
   accounts: Array<{ id: number; code: string; name: string }>;
   history: Array<{
-    payment: { id: number; amount: string; paymentDate: string; status: "pending" | "approved" | "cancelled" | "reversed"; postingId: number | null; reference: string | null };
+    payment: { id: number; batchId: number | null; amount: string; paymentDate: string; status: "pending" | "approved" | "cancelled" | "reversed"; postingId: number | null; reference: string | null };
     source: string;
     sourceJournalId: number;
     canCancel: boolean;
@@ -38,7 +39,7 @@ export function AccountingPayments({ request, onLedgerChange }: { request: Reque
   const [selected, setSelected] = useState("");
   const [amount, setAmount] = useState("");
   const [fundsAccount, setFundsAccount] = useState("");
-  const [decision, setDecision] = useState<{ id: number; amount: string; action: "approve" | "cancel" | "reverse" } | null>(null);
+  const [decision, setDecision] = useState<{ id: number; amount: string; action: "approve" | "cancel" | "reverse"; batch?: boolean } | null>(null);
   const requestKey = useRef<string | null>(null);
   const data = useQuery({ queryKey: paymentsKey, queryFn: () => request<Workspace>(base) });
   const workspace = data.data;
@@ -54,8 +55,8 @@ export function AccountingPayments({ request, onLedgerChange }: { request: Reque
     onSuccess: refresh,
   });
   const change = useMutation({
-    mutationFn: ({ id, action }: NonNullable<typeof decision>) => request(
-      action === "reverse" ? `/api/accounting/journals/${id}/reverse` : `${base}/${id}/${action}`,
+    mutationFn: ({ id, action, batch }: NonNullable<typeof decision>) => request(
+      action === "reverse" ? `/api/accounting/journals/${id}/reverse` : `${batch ? "/api/accounting/payment-batches" : base}/${id}/${action}`,
       { method: "POST" },
     ),
     onSuccess: async (_, variables) => {
@@ -89,6 +90,15 @@ export function AccountingPayments({ request, onLedgerChange }: { request: Reque
 
   if (data.isPending) return <p role="status">Loading payments…</p>;
   if (!workspace) return <p role="alert">{data.error?.message ?? "Could not load payments."}</p>;
+
+  const history = workspace.history.filter((item) => item.payment.batchId == null);
+  const splitGroups = new Map<number, Workspace["history"]>();
+  for (const item of workspace.history) {
+    if (item.payment.batchId == null) continue;
+    const group = splitGroups.get(item.payment.batchId) ?? [];
+    group.push(item);
+    splitGroups.set(item.payment.batchId, group);
+  }
 
   return (
     <section className="space-y-5" aria-label="Accounting payments">
@@ -141,10 +151,12 @@ export function AccountingPayments({ request, onLedgerChange }: { request: Reque
         </Button>
       </form>
 
+      <SplitPaymentForm balances={workspace.balances} accounts={workspace.accounts} request={request} />
+
       <div className="space-y-3">
         <h2 className="font-semibold">Payment history</h2>
         {workspace.history.length === 0 && <p className="text-sm text-muted-foreground">No payments recorded yet.</p>}
-        {workspace.history.map(({ payment, source, sourceJournalId, canCancel }) =>
+        {history.map(({ payment, source, sourceJournalId, canCancel }) =>
           <div key={payment.id} className="flex flex-wrap justify-between gap-3 rounded-xl border p-4">
             <div>
               <p className="font-medium">AED {payment.amount} · {payment.status === "pending" ? "Pending approval" : payment.status}</p>
@@ -164,6 +176,30 @@ export function AccountingPayments({ request, onLedgerChange }: { request: Reque
             {payment.postingId != null && <PaymentRefunds payment={payment} accounts={workspace.accounts} canApprove={workspace.canApprove} request={request} onLedgerChange={onLedgerChange} />}
           </div>,
         )}
+        {[...splitGroups].map(([id, allocations]) => {
+          const { payment, canCancel } = allocations[0];
+          const total = allocations.reduce((sum, row) => sum + Number(row.payment.amount), 0).toFixed(2);
+          return <div key={id} className="space-y-3 rounded-xl border p-4">
+            <p className="font-medium">Split payment #{id} · AED {total} · {payment.status === "pending" ? "Pending approval" : payment.status}</p>
+            <p className="text-sm text-muted-foreground">{payment.paymentDate}{payment.reference && ` · ${payment.reference}`}{payment.postingId && ` · Payment journal #${payment.postingId}`}</p>
+            {allocations.map((row) => <div key={row.payment.id} className="space-y-2 border-t pt-2">
+              <p className="text-sm">AED {row.payment.amount} · Journal #{row.sourceJournalId} · {row.source}</p>
+              {row.payment.postingId != null && <PaymentRefunds payment={row.payment} accounts={workspace.accounts}
+                canApprove={workspace.canApprove} request={request} onLedgerChange={onLedgerChange} />}
+            </div>)}
+            <div className="flex flex-wrap gap-2">
+              {payment.status === "pending" && canCancel && <Button variant="outline" onClick={() => {
+                change.reset(); setDecision({ id, amount: total, action: "cancel", batch: true });
+              }}>Cancel split payment</Button>}
+              {payment.status === "pending" && workspace.canApprove && <Button onClick={() => {
+                change.reset(); setDecision({ id, amount: total, action: "approve", batch: true });
+              }}>Approve split payment</Button>}
+              {payment.status === "approved" && workspace.canApprove && payment.postingId != null && <Button variant="outline" onClick={() => {
+                change.reset(); setDecision({ id: payment.postingId!, amount: total, action: "reverse", batch: true });
+              }}>Reverse split payment</Button>}
+            </div>
+          </div>;
+        })}
       </div>
 
       {workspace.canManageApprovers && <div className="space-y-3 rounded-xl border p-4">

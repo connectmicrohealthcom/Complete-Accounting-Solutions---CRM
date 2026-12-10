@@ -61,7 +61,7 @@ router.post(path, async (req, res) => {
         return { status: 200, body: prior };
       }
       const [payment] = await tx.select().from(payments).where(eq(payments.id, id));
-      if (payment.status !== "approved" || !payment.postingId || date < payment.paymentDate) {
+      if (payment.status !== "approved" || (!payment.postingId && payment.batchId === null) || date < payment.paymentDate) {
         throw new PaymentError("Choose an approved payment and a date on or after its payment date.");
       }
 

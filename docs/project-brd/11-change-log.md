@@ -1,5 +1,11 @@
 # Change Log
 
+## 10 December 2026 — Split payments
+
+- Allocate one receipt or transfer to several open customer balances or several supplier balances. A person confirms which balances belong to that payment.
+- Reserve the amounts together, approve or reverse the group as one transaction, and post a single cash or bank line for matching.
+- Cash-basis reporting and refunds follow the individual allocations.
+
 ## 10 December 2026 — Refund recording and reversal
 
 - A payment approver can record a confirmed full or partial refund against an approved payment using cash or a mapped AED bank account.

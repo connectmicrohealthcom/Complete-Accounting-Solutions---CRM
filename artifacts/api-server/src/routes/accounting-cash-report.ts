@@ -54,7 +54,8 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
       FROM cas_private.accounting_payments payment
       JOIN cash_accounts funds ON funds.id = payment.funds_account_id
       JOIN document_accounts document ON document.source_line_id = payment.source_line_id
-      JOIN journal_events event ON event.original_id = payment.posting_id
+      LEFT JOIN cas_private.accounting_payment_batches batch ON batch.id = payment.batch_id
+      JOIN journal_events event ON event.original_id = COALESCE(payment.posting_id, batch.posting_id)
       UNION ALL
       SELECT document.id, event.id, event.entry_date,
         -event.direction * refund.amount, 0::numeric, 0::numeric
@@ -136,10 +137,11 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
       COALESCE(SUM(amount) FILTER (WHERE type = 'expense'), 0) AS "totalExpenses",
       (SELECT COUNT(*)::int FROM uncovered) AS "excludedPostings",
       (
-        SELECT COUNT(*)::int
+        SELECT COUNT(DISTINCT event.id)::int
         FROM cas_private.accounting_payments payment
         JOIN accounts funds ON funds.id = payment.funds_account_id
-        JOIN journal_events event ON event.id = payment.posting_id
+        LEFT JOIN cas_private.accounting_payment_batches batch ON batch.id = payment.batch_id
+        JOIN journal_events event ON event.id = COALESCE(payment.posting_id, batch.posting_id)
         WHERE funds.code = '1010' AND event.entry_date >= ${from}
       ) AS "clearingReceipts",
       (
