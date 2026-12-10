@@ -9,6 +9,7 @@ const settings = [
   ["manage_vat", "Configure VAT codes"],
   ["view_audit", "View and export audit history"],
   ["extend_prepaid", "Extend gift card and membership expiry"],
+  ["settle_card_payouts", "Confirm card payouts"],
 ] as const;
 type Capability = (typeof settings)[number][0];
 

@@ -37,6 +37,12 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
       FROM journal_entries
       WHERE status IN ('posted', 'reversed') AND entry_date <= ${to}
     ),
+    settled_receipts AS (
+      SELECT receipt.journal_entry_id AS receipt_journal_id, event.id AS event_id, event.entry_date, event.direction
+      FROM cas_private.accounting_card_settlement_lines match
+      JOIN journal_lines receipt ON receipt.id = match.receipt_line_id
+      JOIN journal_events event ON event.original_id = match.journal_entry_id
+    ),
     document_accounts AS (
       SELECT document.id, control.id AS source_line_id, pnl.account_id,
         (control.debit + control.credit) AS gross,
@@ -56,6 +62,14 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
       JOIN document_accounts document ON document.source_line_id = payment.source_line_id
       LEFT JOIN cas_private.accounting_payment_batches batch ON batch.id = payment.batch_id
       JOIN journal_events event ON event.original_id = COALESCE(payment.posting_id, batch.posting_id)
+      UNION ALL
+      SELECT document.id, event.event_id, event.entry_date,
+        event.direction * payment.amount, 0::numeric, 0::numeric
+      FROM cas_private.accounting_payments payment
+      JOIN accounts funds ON funds.id = payment.funds_account_id AND funds.code = '1010'
+      LEFT JOIN cas_private.accounting_payment_batches batch ON batch.id = payment.batch_id
+      JOIN document_accounts document ON document.source_line_id = payment.source_line_id
+      JOIN settled_receipts event ON event.receipt_journal_id = COALESCE(payment.posting_id, batch.posting_id)
       UNION ALL
       SELECT document.id, event.id, event.entry_date,
         -event.direction * refund.amount, 0::numeric, 0::numeric
@@ -94,16 +108,24 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
       FROM journal_events event
       JOIN journal_entries original ON original.id = event.original_id
       JOIN journal_lines line ON line.journal_entry_id = event.id
-      WHERE original.reference_type IN ('sale', 'expense')
+      WHERE original.reference_type IN ('sale', 'expense', 'accounting_card_settlement')
         AND EXISTS (
           SELECT 1 FROM journal_lines funds JOIN cash_accounts account ON account.id = funds.account_id
           WHERE funds.journal_entry_id = event.id
         )
     ),
+    settled_sales AS (
+      SELECT line.account_id, event.entry_date, event.direction * (line.credit - line.debit) AS amount
+      FROM settled_receipts event JOIN journal_entries sale ON sale.id = event.receipt_journal_id
+      JOIN journal_lines line ON line.journal_entry_id = sale.id
+      WHERE sale.reference_type = 'sale'
+    ),
     recognized AS (
       SELECT account_id, amount FROM document_postings WHERE entry_date >= ${from}
       UNION ALL
       SELECT account_id, amount FROM direct_postings WHERE entry_date >= ${from}
+      UNION ALL
+      SELECT account_id, amount FROM settled_sales WHERE entry_date >= ${from}
     ),
     report AS (
       SELECT account.code, account.name, account.type,
@@ -119,6 +141,11 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
       WHERE event.entry_date >= ${from}
         AND original.reference_type IS DISTINCT FROM 'accounting_document'
         AND original.reference_type IS DISTINCT FROM 'accounting_credit'
+        AND original.reference_type IS DISTINCT FROM 'accounting_card_settlement'
+        AND NOT (original.reference_type IS NOT DISTINCT FROM 'sale' AND EXISTS (
+          SELECT 1 FROM settled_receipts card WHERE card.receipt_journal_id = original.id
+          GROUP BY card.receipt_journal_id HAVING SUM(card.direction) > 0
+        ))
         AND NOT (COALESCE(original.reference_type, '') IN ('sale', 'expense') AND EXISTS (
           SELECT 1 FROM journal_lines funds JOIN cash_accounts account ON account.id = funds.account_id
           WHERE funds.journal_entry_id = event.id
@@ -138,11 +165,19 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
       (SELECT COUNT(*)::int FROM uncovered) AS "excludedPostings",
       (
         SELECT COUNT(DISTINCT event.id)::int
-        FROM cas_private.accounting_payments payment
-        JOIN accounts funds ON funds.id = payment.funds_account_id
-        LEFT JOIN cas_private.accounting_payment_batches batch ON batch.id = payment.batch_id
-        JOIN journal_events event ON event.id = COALESCE(payment.posting_id, batch.posting_id)
-        WHERE funds.code = '1010' AND event.entry_date >= ${from}
+        FROM journal_events event
+        JOIN journal_entries original ON original.id = event.id
+        JOIN journal_lines receipt ON receipt.journal_entry_id = original.id
+        JOIN accounts funds ON funds.id = receipt.account_id AND funds.code = '1010'
+        WHERE original.reference_type IN ('sale', 'accounting_payment', 'accounting_payment_batch')
+          AND receipt.debit > 0 AND event.entry_date >= ${from}
+          AND NOT EXISTS (
+            SELECT 1 FROM journal_events reversal WHERE reversal.original_id = original.id AND reversal.direction = -1
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM settled_receipts card WHERE card.receipt_journal_id = original.id
+            GROUP BY card.receipt_journal_id HAVING SUM(card.direction) > 0
+          )
       ) AS "clearingReceipts",
       (
         SELECT COUNT(*)::int

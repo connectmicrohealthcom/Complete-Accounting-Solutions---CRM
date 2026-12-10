@@ -50,7 +50,7 @@ export default function Accounting(){
   {tab==="opening balances" && <OpeningBalancePreview request={get} canPost={can("opening_balances")} onLedgerChange={load} />}
   {tab==="documents" && <AccountingDocumentDrafts request={get} accounts={accounts} onLedgerChange={load}
     canPost={can("post_documents")} canCredit={can("post_credits")} canReverse={can("reverse_documents")} canManageVat={can("manage_vat")} />}
-  {tab==="banking" && <BankReconciliation request={get} accounts={accounts} />}
+  {tab==="banking" && <BankReconciliation request={get} accounts={accounts} canSettle={can("settle_card_payouts")} onLedgerChange={load} />}
   {tab==="payments" && <AccountingPayments request={get} onLedgerChange={load} />}
   {tab==="statements" && <FinancialStatements request={get} />}
   {tab==="periods" && <AccountingPeriods request={get} canReopen={can("reopen_periods")} />}

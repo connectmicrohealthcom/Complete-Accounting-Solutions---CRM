@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Router, type IRouter } from "express";
 import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
-import { db, accountingCreditsTable, accountingPaymentBatchesTable, accountingPaymentsTable, accountingRefundsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
+import { db, accountingCardSettlementLinesTable, accountingCreditsTable, accountingPaymentBatchesTable, accountingPaymentsTable, accountingRefundsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
 import { audit, isCalendarDate, assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
 import { hasAccountingAccess, requireAccountingAccess } from "../services/accounting-access";
@@ -193,6 +193,15 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       const [original]=await tx.select().from(journalEntriesTable).where(eq(journalEntriesTable.id,id)).for("update");
       if(!original || original.status!=="posted") throw new Error("JOURNAL_NOT_POSTED");
       const actor = req.session.staffId!;
+      const [settlement] = await tx.select({ id: accountingCardSettlementLinesTable.journalEntryId })
+        .from(accountingCardSettlementLinesTable)
+        .innerJoin(journalLinesTable, eq(journalLinesTable.id, accountingCardSettlementLinesTable.receiptLineId))
+        .innerJoin(journalEntriesTable, eq(journalEntriesTable.id, accountingCardSettlementLinesTable.journalEntryId))
+        .where(and(eq(journalLinesTable.journalEntryId, id), eq(journalEntriesTable.status, "posted"))).limit(1);
+      if (settlement) throw new PaymentError("Reverse the card payout before reversing this receipt.");
+      if (original.referenceType === "accounting_card_settlement" && !await hasAccountingAccess(tx, req, "settle_card_payouts")) {
+        throw new PaymentError("You do not have card payout permission.", 403);
+      }
       let linkedBatchId: number | undefined;
       let linkedPayment: typeof accountingPaymentsTable.$inferSelect | undefined;
       if (original.referenceType === "accounting_payment") {
@@ -258,7 +267,7 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       `);
       if (matched.rows.length) throw new PaymentError("Remove the bank match before reversing this journal.");
       const now = new Date();
-      const entryDate = (original.referenceType === "accounting_credit" || original.referenceType === "accounting_refund")
+      const entryDate = ["accounting_credit", "accounting_refund", "accounting_card_settlement"].includes(original.referenceType ?? "")
         ? new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dubai" }).format(now)
         : now.toISOString().slice(0, 10);
       await assertOpenPeriod(tx, entryDate);

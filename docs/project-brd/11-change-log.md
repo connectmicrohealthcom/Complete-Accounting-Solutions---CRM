@@ -1,5 +1,11 @@
 # Change Log
 
+## 10 December 2026 — Manual card payouts
+
+- An authorized user can confirm the receipts and fee listed on a processor statement. CAS matches the resulting journal to the bank deposit only if the net amount is exact.
+- A confirmed payout moves the gross amount out of card clearing and records the bank deposit and fee. Cash-basis profit and loss recognizes the settled activity on the payout date.
+- Settled receipts cannot be used twice. Reverse a payout after unmatching it to release the original receipts. Processor-specific automatic matching and net-refund statements require further integration.
+
 ## 10 December 2026 — Split payments
 
 - Allocate one receipt or transfer to several open customer balances or several supplier balances. A person confirms which balances belong to that payment.

@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { CardPayout } from "./card-payout";
 import { Label } from "@/components/ui/label";
 
 type LedgerAccount = { id: number; code: string; name: string; type: string; isActive: boolean };
@@ -13,9 +14,11 @@ const key = ["accounting", "bank-reconciliation"] as const;
 const selectClass = "h-10 w-full rounded-md border border-input bg-background px-3 text-sm";
 const json = (body: object): RequestInit => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
-export function BankReconciliation({ request, accounts }: {
+export function BankReconciliation({ request, accounts, canSettle, onLedgerChange }: {
   request: <T>(url: string, options?: RequestInit) => Promise<T>;
   accounts: LedgerAccount[];
+  canSettle: boolean;
+  onLedgerChange: () => Promise<void>;
 }) {
   const client = useQueryClient();
   const [reviewId, setReviewId] = useState<number | null>(null);
@@ -110,6 +113,8 @@ export function BankReconciliation({ request, accounts }: {
           )}
         </div>
         <p className="text-sm">{deposit.reconciliationStatus === "reconciled" ? `Matched · Journal line #${deposit.matchedJournalLineId}` : "Unmatched"}</p>
+        {canSettle && !deposit.amount.startsWith("-") && <CardPayout deposit={deposit} accounts={accounts}
+          request={request} onLedgerChange={onLedgerChange} />}
         {reviewId === deposit.id && decide.error && <p role="alert" className="text-destructive">{decide.error.message}</p>}
         {reviewId === deposit.id && deposit.reconciliationStatus === "unreconciled" && (
           <div className="space-y-2">

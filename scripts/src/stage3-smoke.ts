@@ -138,7 +138,7 @@ async function main(){
  const billPosted = await post(billPosting, { version: rounded.version, ledgerAccountId: expenseAccount.id });
  await expectStatus(billPosted, 200, "Post VAT-inclusive supplier bill");
  const billJournal = (await billPosted.json() as TaxDocument).journalEntryId;
- const documentJournals = await request<Array<{ entry: { id: number }; lines: Array<{ accountId: number; debit: string; credit: string }> }>>("/api/accounting/journals");
+ const documentJournals = await request<Array<{ entry: { id: number }; lines: Array<{ id: number; accountId: number; debit: string; credit: string }> }>>("/api/accounting/journals");
  for (const [journalId, code, debit, credit] of [
    [postedInvoices[0].journalEntryId, "2100", "0.00", "5.00"],
    [billJournal, "2110", "0.48", "0.00"],
@@ -392,6 +392,49 @@ async function main(){
  assert.equal(withdrawals[0].journalId, withdrawalJournalId);
  await expectStatus(await post(`${banking}/${duplicate}/reconcile`, { journalLineId: withdrawals[0].id }), 409, "Reject a withdrawal line for a deposit");
  await expectStatus(await post(`${banking}/${withdrawalEntry.id}/reconcile`, { journalLineId: withdrawals[0].id }), 200, "Match a withdrawal manually");
+
+ const cardReportPath = `/api/accounting/cash-profit-loss?from=${today}&to=${today}`;
+ const cardReportBefore = await request<{ totalRevenue: number; totalExpenses: number }>(cardReportPath);
+ const cardSaleJournals: number[] = [];
+ for (let count = 0; count < 2; count++) {
+   const sale = await request<{ id: number }>("/api/sales", {
+     method: "POST", body: JSON.stringify({
+       staffId: login.user.id, paymentMethod: "card",
+       items: [{ type: "product", referenceId: product.id, name: "Stage 3 close fixture", quantity: 1, unitPrice: 20 }],
+     }),
+   });
+   const posting = await request<{ journalEntryId: number }>(`/api/accounting/post-sale/${sale.id}`, { method: "POST" });
+   cardSaleJournals.push(posting.journalEntryId);
+ }
+ const cardPendingReport = await request<typeof cardReportBefore>(cardReportPath);
+ assert.equal(cardPendingReport.totalRevenue, cardReportBefore.totalRevenue);
+ const payoutDeposit = await deposit("38.00");
+ const payoutPath = `${banking}/${payoutDeposit}/card-settlement`;
+ const candidates = await request<{ receipts: Array<{ id: number; amount: string; description: string }> }>(payoutPath);
+ const recentJournals = await request<typeof documentJournals>("/api/accounting/journals");
+ const clearingAccount = accounts.find((account) => account.code === "1010")!;
+ const cardLines = cardSaleJournals.map((id) => recentJournals.find(({ entry }) => entry.id === id)!.lines
+   .find((line) => line.accountId === clearingAccount.id));
+ const receiptIds = cardLines.map((line) => line!.id);
+ assert.ok(receiptIds.every((id) => candidates.receipts.some((row) => row.id === id)));
+ const payoutPayload = { receiptIds, confirmed: true, feeAmount: "2.00", feeAccountId: expenseAccount.id };
+ await expectStatus(await post(payoutPath, { ...payoutPayload, feeAmount: "1.99" }), 409, "Require an exact net payout");
+ const payout = await post(payoutPath, payoutPayload);
+ await expectStatus(payout, 201, "Confirm and match a card payout");
+ const postedPayout = await payout.json() as { journalId: number; deposit: { reconciliationStatus: string } };
+ assert.equal(postedPayout.deposit.reconciliationStatus, "reconciled");
+ const cardAfterPayout = await request<typeof cardReportBefore>(cardReportPath);
+ assert.equal(Math.round((cardAfterPayout.totalRevenue - cardReportBefore.totalRevenue) * 100), 4000);
+ assert.equal(Math.round((cardAfterPayout.totalExpenses - cardReportBefore.totalExpenses) * 100), 200);
+ const secondPayoutDeposit = await deposit("38.00");
+ await expectStatus(await post(`${banking}/${secondPayoutDeposit}/card-settlement`, payoutPayload), 409, "Protect against using the same card receipts twice");
+ await expectStatus(await post(`/api/accounting/journals/${cardSaleJournals[0]}/reverse`), 409, "Protect a settled card receipt");
+ await expectStatus(await post(`/api/accounting/journals/${postedPayout.journalId}/reverse`), 409, "Protect matched payouts");
+ await expectStatus(await post(`${banking}/${payoutDeposit}/unmatch`), 200, "Remove match before reversing the payout");
+ await expectStatus(await post(`/api/accounting/journals/${postedPayout.journalId}/reverse`), 201, "Reverse an unmatched payout");
+ const payoutReversedReport = await request<typeof cardReportBefore>(cardReportPath);
+ assert.deepEqual([payoutReversedReport.totalRevenue, payoutReversedReport.totalExpenses], [cardReportBefore.totalRevenue, cardReportBefore.totalExpenses]);
+ await expectStatus(await post(`${banking}/${secondPayoutDeposit}/card-settlement`, payoutPayload), 201, "Reversed payout releases original receipts");
 
  const periodInput = { name: `Stage 3 close ${Date.now()}`, startDate: today, endDate: today };
  await expectStatus(await post("/api/accounting/periods", { ...periodInput, startDate: "2000-02-30" }), 400, "Invalid period date");

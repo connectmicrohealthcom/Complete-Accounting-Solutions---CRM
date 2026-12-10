@@ -93,8 +93,8 @@ export function FinancialStatements({
           <p className="text-sm text-muted-foreground">{range.from ? `${range.from} through ${data.asOf}` : `All activity through ${data.asOf}`}</p>
         </div>
         {data.basis === "cash" && <p className="text-sm text-muted-foreground">
-          Includes cash and bank sales, expenses, and approved payments against invoices and bills.
-          Other profit-and-loss postings excluded in this date range: {data.period.excludedPostings}. Payments recorded in card clearing: {data.period.clearingReceipts}. Refunds outside the report coverage: {data.period.excludedRefunds}.
+          Includes cash and bank sales, expenses, approved invoice and bill payments, and confirmed card payouts.
+          Other profit-and-loss postings excluded in this date range: {data.period.excludedPostings}. Card receipts awaiting settlement: {data.period.clearingReceipts}. Refunds outside the report coverage: {data.period.excludedRefunds}.
         </p>}
         <div className="grid gap-4 lg:grid-cols-2"><AmountTable title="Revenue" rows={data.period.revenue} /><AmountTable title="Expenses" rows={data.period.expenses} /></div>
         <p className="text-sm font-medium">Net profit {money.format(data.period.netProfit)}</p>
