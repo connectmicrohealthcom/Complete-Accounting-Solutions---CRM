@@ -1,5 +1,13 @@
 # Change Log
 
+## 10 December 2026 — CAS-ACC-006 invoice and supplier bill drafts
+
+- Add a Documents tab to create and edit customer invoice and supplier bill drafts, including custom headings, dates, references and exact AED line amounts.
+- Record edits in the accounting audit trail. Retry keys prevent duplicate drafts and revision checks protect concurrent edits.
+- Draft totals are before VAT. Drafts are saved for review and leave the posted ledger unchanged. Posting, live invoice issuance, and UAE e-invoicing remain subsequent work.
+
+
+
 ## 10 December 2026 — CAS-ACC-007 manual bank deposit matching
 
 - Configure AED bank accounts and record incoming deposits. Review eligible exact matches before confirming or removing a match.
