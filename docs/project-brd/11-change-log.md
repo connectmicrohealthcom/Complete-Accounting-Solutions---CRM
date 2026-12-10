@@ -1,5 +1,9 @@
 # Change Log
 
+## 10 December 2026 — Accounting audit history
+
+- Administrators can review recorded accounting changes by Dubai date, including who performed each action and the recorded reason for reopening a period.
+- Export the loaded event list as CSV. The audit view displays event metadata and leaves internal before and after payloads in the database.
 ## 10 December 2026 — CAS-ACC-011 opening balance import
 
 - Preview and post a balanced AED opening journal on an accountant-approved date. Require an administrator and record the confirmation in the accounting audit trail.
