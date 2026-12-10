@@ -1,5 +1,6 @@
 import bcrypt from "bcryptjs";
 import pg from "pg";
+import { smokeAccountingPayments } from "./stage3-payments-smoke";
 
 const base=process.env.SMOKE_BASE_URL??"http://127.0.0.1:5001";
 let cookie="";
@@ -23,6 +24,11 @@ async function main(){
  const pool=new pg.Pool({connectionString:process.env.DATABASE_URL});
  const hash=await bcrypt.hash(password,10);
  await pool.query(`INSERT INTO staff (name,email,password_hash,role,is_active) VALUES ('Stage 3 Admin',$1,$2,'admin',true) ON CONFLICT (email) DO UPDATE SET password_hash=EXCLUDED.password_hash,role='admin',is_active=true`,[email,hash]);
+ const managerEmail = "stage3-payment-manager@completeaccounting.test";
+ const managerRow = await pool.query<{ id: number }>(`INSERT INTO staff (name,email,password_hash,role,is_active)
+   VALUES ('Stage 3 Payment Manager',$1,$2,'manager',true)
+   ON CONFLICT (email) DO UPDATE SET password_hash=EXCLUDED.password_hash,role='manager',is_active=true
+   RETURNING id`, [managerEmail, hash]);
  await pool.end();
  const login = await request<{ user: { id: number } }>("/api/auth/login", { method: "POST", body: JSON.stringify({ email, password }) });
  const accounts=await request<any[]>("/api/accounting/accounts");
@@ -144,6 +150,15 @@ async function main(){
  const expensePosting = await request<{ journalEntryId: number }>(`/api/accounting/post-expense/${expenseFixture.id}`, { method: "POST" });
  await request(`/api/accounting/journals/${expensePosting.journalEntryId}/reverse`, { method: "POST" });
 
+ const managerLogin = await fetch(base + "/api/auth/login", {
+   method: "POST", headers: { "Content-Type": "application/json" },
+   body: JSON.stringify({ email: managerEmail, password }),
+ });
+ await expectStatus(managerLogin, 200, "Payment manager login");
+ const managerCookie = managerLogin.headers.get("set-cookie")?.split(";")[0];
+ if (!managerCookie) throw new Error("Payment manager session missing");
+ const pendingAtClose = await smokeAccountingPayments(base, cookie, managerCookie, managerRow.rows[0].id, today, accounts);
+
  const periodInput = { name: `Stage 3 close ${Date.now()}`, startDate: today, endDate: today };
  await expectStatus(await post("/api/accounting/periods", { ...periodInput, startDate: "2000-02-30" }), 400, "Invalid period date");
  const period = await request<{ id: number }>("/api/accounting/periods", { method: "POST", body: JSON.stringify(periodInput) });
@@ -155,6 +170,9 @@ async function main(){
  }
  const closed = await (first.ok ? first : second).json() as { status: string; closedAt: string | null };
  if (closed.status !== "closed" || !closed.closedAt) throw new Error("Accounting period did not close");
+
+ await expectStatus(await post(`/api/accounting/payments/${pendingAtClose}/approve`), 409, "Closed period payment approval");
+ await expectStatus(await post(`/api/accounting/payments/${pendingAtClose}/cancel`), 200, "Cancel payment from a closed period");
 
  const journalInput = {
    entryDate: today,
