@@ -1,5 +1,11 @@
 # Change Log
 
+## 10 December 2026 — CAS-ACC-008 VAT and document posting
+
+- Apply one VAT code per AED customer invoice or supplier bill. Capture inclusive or exclusive prices, review rounded amounts, and map input and output VAT to configured ledger accounts.
+- Post the reviewed draft as a balanced journal in an open period. Posting locks the draft, records the actor and makes the receivable or payable available for full or partial payments. A retry returns the original journal.
+- Posting records the document internally. Tax invoice issuance, statutory credit notes, VAT filing and delivery through a UAE accredited service provider are separate from this workflow.
+
 ## 10 December 2026 — CAS-ACC-006 invoice and supplier bill drafts
 
 - Add a Documents tab to create and edit customer invoice and supplier bill drafts, including custom headings, dates, references and exact AED line amounts.

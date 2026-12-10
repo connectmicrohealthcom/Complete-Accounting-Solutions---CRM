@@ -3,6 +3,7 @@ import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import { db, accountingPaymentsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
 import { audit, isCalendarDate, assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
+import { parseTaxRate } from "../services/document-vat";
 import { previewOpeningBalances } from "../services/opening-balances";
 
 import { canApprovePayment, guardPaymentJournalReversal, lockPaymentSource, PaymentError, rejectLegacyControlAllocation } from "../services/accounting-payments";
@@ -211,14 +212,33 @@ router.get("/accounting/tax-codes", async(_req,res)=>{
   res.json(await db.select().from(taxCodesTable).orderBy(taxCodesTable.code));
 });
 
-router.post("/accounting/tax-codes", async(req,res)=>{
-  const {code,name,rate,outputAccountId,inputAccountId}=req.body;
-  if(!code||!name||rate==null||Number(rate)<0){res.status(400).json({error:"Valid tax code, name and rate are required"});return;}
-  const [row]=await db.insert(taxCodesTable).values({code,name,rate:String(rate),outputAccountId:outputAccountId?Number(outputAccountId):null,inputAccountId:inputAccountId?Number(inputAccountId):null}).returning();
-  res.status(201).json(row);
+router.post("/accounting/tax-codes", async (req, res) => {
+  if (req.session.role !== "admin") {
+    res.status(403).json({ error: "An administrator must configure VAT codes." });
+    return;
+  }
+  const { code, name, rate, outputAccountId, inputAccountId } = req.body ?? {};
+  if (typeof code !== "string" || !/^[A-Z0-9_]{1,20}$/.test(code) || typeof name !== "string" ||
+      !name.trim() || name.length > 80 || typeof rate !== "string" || parseTaxRate(rate) === null ||
+      !Number.isInteger(outputAccountId) || !Number.isInteger(inputAccountId) ||
+      outputAccountId <= 0 || inputAccountId <= 0 || outputAccountId > 2147483647 || inputAccountId > 2147483647) {
+    res.status(400).json({ error: "Enter a unique VAT code, name, rate from 0 to 100, and both VAT accounts." });
+    return;
+  }
+  const result = await db.transaction(async (tx) => {
+    const accounts = await tx.select().from(accountsTable).where(inArray(accountsTable.id, [outputAccountId, inputAccountId])).for("share");
+    if (!accounts.some((account) => account.id === outputAccountId && account.type === "liability" && account.isActive && account.code !== "2000") ||
+        !accounts.some((account) => account.id === inputAccountId && account.type === "asset" && account.isActive && account.code !== "1100")) {
+      return { status: 400, body: { error: "Select an active input VAT asset and output VAT liability account." } };
+    }
+    const [row] = await tx.insert(taxCodesTable).values({ code, name: name.trim(), rate, outputAccountId, inputAccountId })
+      .onConflictDoNothing({ target: taxCodesTable.code }).returning();
+    if (!row) return { status: 409, body: { error: "This VAT code already exists." } };
+    await audit(tx, "create", "tax_code", row.id, null, row, req.session.staffId);
+    return { status: 201, body: row };
+  });
+  res.status(result.status).json(result.body);
 });
-
-
 
 router.post("/accounting/periods", async (req, res) => {
   const { name, startDate, endDate } = req.body;

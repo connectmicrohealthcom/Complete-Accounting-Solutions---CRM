@@ -102,6 +102,57 @@ async function main(){
  assert.ok(saved.some((item) => item.kind === "supplier_bill"));
  assert.equal((await request<unknown[]>("/api/accounting/journals")).length, ledgerBeforeDrafts);
 
+ const taxCodes = await request<Array<{ id: number; code: string }>>("/api/accounting/tax-codes");
+ const vatCode = taxCodes.find((code) => code.code === "VAT5")!;
+ const expenseAccount = accounts.find((account) => account.code === "6000")!;
+ const taxable = await post(draftsPath, {
+   ...invoiceInput, requestKey: randomUUID(), taxCodeId: vatCode.id,
+   lines: [{ description: "Service", amount: "100.00" }],
+ });
+ await expectStatus(taxable, 201, "Create VAT-exclusive invoice");
+ type TaxDocument = { id: number; version: number; journalEntryId: number; totals: Record<string, unknown> };
+ const taxableInvoice = await taxable.json() as TaxDocument;
+ assert.deepEqual(taxableInvoice.totals, { net: "100.00", vat: "5.00", total: "105.00", rate: "5.0000", code: "VAT5", requiresRounding: false });
+ const invoicePosting = `${draftsPath}/${taxableInvoice.id}/post`;
+ const postingPayload = { version: taxableInvoice.version, ledgerAccountId: revenue.id };
+ const concurrentPosts = await Promise.all([post(invoicePosting, postingPayload), post(invoicePosting, postingPayload)]);
+ const postedInvoices = [];
+ for (const response of concurrentPosts) {
+   await expectStatus(response, 200, "Post invoice once across concurrent requests");
+   postedInvoices.push(await response.json() as TaxDocument);
+ }
+ assert.equal(postedInvoices[0].journalEntryId, postedInvoices[1].journalEntryId);
+ const inclusive = await post(draftsPath, {
+   ...invoiceInput, requestKey: randomUUID(), kind: "supplier_bill", taxCodeId: vatCode.id, taxMode: "inclusive",
+   lines: [{ description: "Supplies", amount: "10.00" }],
+ });
+ await expectStatus(inclusive, 201, "Create VAT-inclusive bill");
+ const billToPost = await inclusive.json() as TaxDocument;
+ assert.deepEqual(billToPost.totals, { net: "9.52", vat: "0.48", total: "10.00", rate: "5.0000", code: "VAT5", requiresRounding: true });
+ const billPosting = `${draftsPath}/${billToPost.id}/post`;
+ await expectStatus(await post(billPosting, { version: billToPost.version, ledgerAccountId: expenseAccount.id }), 400, "Require review of rounded VAT");
+ const rounded = await request(`${draftsPath}/${billToPost.id}`, {
+   method: "PUT",
+   body: JSON.stringify({ ...billToPost, roundVat: true }),
+ });
+ const billPosted = await post(billPosting, { version: rounded.version, ledgerAccountId: expenseAccount.id });
+ await expectStatus(billPosted, 200, "Post VAT-inclusive supplier bill");
+ const billJournal = (await billPosted.json() as TaxDocument).journalEntryId;
+ const documentJournals = await request<Array<{ entry: { id: number }; lines: Array<{ accountId: number; debit: string; credit: string }> }>>("/api/accounting/journals");
+ for (const [journalId, code, debit, credit] of [
+   [postedInvoices[0].journalEntryId, "2100", "0.00", "5.00"],
+   [billJournal, "2110", "0.48", "0.00"],
+ ] as const) {
+   const journal = documentJournals.find(({ entry }) => entry.id === journalId)!;
+   const vatLine = journal.lines.find(({ accountId }) => accountId === accounts.find((account) => account.code === code)!.id)!;
+   assert.equal(vatLine.debit, debit);
+   assert.equal(vatLine.credit, credit);
+ }
+ // Restore the ledger amounts expected by later regression checks.
+ for (const id of [postedInvoices[0].journalEntryId, billJournal]) {
+   await expectStatus(await post(`/api/accounting/journals/${id}/reverse`, { entryDate: today }), 201, "Reverse a posted document");
+ }
+
  const precision = await fetch(`${base}/api/accounting/journals`, {
    method: "POST",
    headers: { "Content-Type": "application/json", cookie },

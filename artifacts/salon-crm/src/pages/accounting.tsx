@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useGetMe } from "@workspace/api-client-react";
 import { Link } from "wouter";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import { AccountingDocumentDrafts } from "@/components/accounting/accounting-document-drafts";
@@ -13,6 +14,7 @@ async function get<T>(path:string, options?:RequestInit):Promise<T>{const r=awai
 type Account={id:number;code:string;name:string;type:string;isActive:boolean};
 type Journal={entry:{id:number;entryDate:string;description:string;status:string;source:string;referenceType:string|null;referenceId:number|null};lines:Array<{accountId:number;debit:string;credit:string;description?:string}>};
 export default function Accounting(){
+ const { data: user } = useGetMe();
  const [accounts,setAccounts]=useState<Account[]>([]); const [journals,setJournals]=useState<Journal[]>([]);
  const [tb,setTb]=useState<any>(null); const [pl,setPl]=useState<any>(null); const [bs,setBs]=useState<any[]>([]);
  const [ledgerAccount, setLedgerAccount] = useState<{ id: number; code: string; name: string } | null>(null);
@@ -39,7 +41,7 @@ export default function Accounting(){
   </div>}
   {tab==="accounts"&&<div className="rounded-xl border overflow-auto"><table className="w-full text-sm"><thead><tr className="border-b text-left"><th className="p-3">Code</th><th className="p-3">Name</th><th className="p-3">Type</th><th className="p-3">Status</th></tr></thead><tbody>{accounts.map(a=><tr key={a.id} className="border-b"><td className="p-3 font-mono">{a.code}</td><td className="p-3">{a.name}</td><td className="p-3 capitalize">{a.type}</td><td className="p-3">{a.isActive?"Active":"Inactive"}</td></tr>)}</tbody></table></div>}
   {tab==="opening balances" && <OpeningBalancePreview request={get} />}
-  {tab==="documents" && <AccountingDocumentDrafts request={get} />}
+  {tab==="documents" && <AccountingDocumentDrafts request={get} accounts={accounts} isAdmin={user?.role === "admin"} onLedgerChange={load} />}
   {tab==="banking" && <BankReconciliation request={get} accounts={accounts} />}
   {tab==="payments" && <AccountingPayments request={get} onLedgerChange={load} />}
   {tab==="periods" && <AccountingPeriods request={get} />}
