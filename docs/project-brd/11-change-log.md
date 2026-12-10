@@ -1,5 +1,11 @@
 # Change Log
 
+## 10 December 2026 — Document credits and cash-basis profit and loss
+
+- Post internal credits against unpaid invoices or bills using the original ledger and VAT accounts. Credit posting respects closed periods and payment reservations and records the reason, amount and journal. Credit reversals restore the outstanding balance.
+- Cash-basis profit and loss covers posted sales and expenses paid through cash or an AED bank account, and approved invoice or bill payments through those accounts. It includes payment and credit reversals on their effective dates and reports excluded journal activity. Card clearing requires an agreed settlement workflow.
+- Internal credits leave statutory issuance, provider delivery and refunds for separately approved workflows.
+
 ## 10 December 2026 — Accounting audit history
 
 - Administrators can review recorded accounting changes by Dubai date, including who performed each action and the recorded reason for reopening a period.

@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { DocumentCredits } from "./document-credits";
 
 type Kind = "customer_invoice" | "supplier_bill";
 type Line = { description: string; amount: string };
@@ -197,6 +198,7 @@ export function AccountingDocumentDrafts({
             <Button type="button" variant="outline" disabled={save.isPending || post.isPending} onClick={() => { save.reset(); load(draft); }}>Edit draft #{draft.id}</Button>
             {isAdmin && <Button type="button" variant="outline" disabled={save.isPending || post.isPending} onClick={() => { post.reset(); setPosting(draft); }}>Review posting</Button>}
           </div>}
+          {draft.journalEntryId && <DocumentCredits id={draft.id} date={draft.documentDate} canPost={isAdmin} request={request} onLedgerChange={onLedgerChange} />}
           {posting?.id === draft.id && <form className="w-full space-y-3 border-t pt-3" onSubmit={(event) => {
             event.preventDefault();
             post.mutate({ draft, ledgerAccountId: Number(new FormData(event.currentTarget).get("ledgerAccountId")) });

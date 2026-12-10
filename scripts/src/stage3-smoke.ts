@@ -148,6 +148,46 @@ async function main(){
    assert.equal(vatLine.debit, debit);
    assert.equal(vatLine.credit, credit);
  }
+ const paymentRoute = "/api/accounting/payments";
+ const postedInvoiceId = postedInvoices[0].journalEntryId;
+ const cashReport = `/api/accounting/cash-profit-loss?from=${today}&to=${today}`;
+ const beforeCash = await request<{ totalRevenue: number }>(cashReport);
+ const balancesBeforeCredit = await request<{ balances: Array<{ id: number; journalId: number; remaining: string }> }>(paymentRoute);
+ const source = balancesBeforeCredit.balances.find((balance) => balance.journalId === postedInvoiceId)!;
+ assert.equal(source.remaining, "105.00");
+ const payment = await post(paymentRoute, {
+   requestKey: randomUUID(), sourceLineId: source.id, fundsAccountId: cash.id, amount: "30.00", paymentDate: today,
+ });
+ await expectStatus(payment, 201, "Record a partial receipt before crediting");
+ const payId = (await payment.json() as { id: number }).id;
+ const afterPending = await request<{ totalRevenue: number }>(cashReport);
+ assert.equal(afterPending.totalRevenue, beforeCash.totalRevenue);
+ const creditRoute = `${draftsPath}/${taxableInvoice.id}/credits`;
+ const creditBody = { date: today, amount: "40.00", reason: "Test customer adjustment", requestKey: randomUUID() };
+ await expectStatus(await post(creditRoute, { ...creditBody, amount: "80.00" }), 409, "Reserve pending payments before crediting");
+ const approval = await post(`${paymentRoute}/${payId}/approve`);
+ await expectStatus(approval, 200, "Approve the partial cash receipt");
+ const paymentPosting = (await approval.json() as { postingId: number }).postingId;
+ const afterApproval = await request<{ totalRevenue: number }>(cashReport);
+ assert.equal(Math.round((afterApproval.totalRevenue - beforeCash.totalRevenue) * 100), 2857);
+ const pairedCredits = await Promise.all([post(creditRoute, creditBody), post(creditRoute, creditBody)]);
+ assert.deepEqual(pairedCredits.map((response) => response.status).sort(), [200, 201]);
+ const credit = await pairedCredits[0].json() as { journalEntryId: number; vat: string; amount: string };
+ assert.equal(credit.vat, "1.90");
+ assert.equal(credit.amount, "40.00");
+ const afterCredit = await request<typeof balancesBeforeCredit>(paymentRoute);
+ assert.equal(afterCredit.balances.find((balance) => balance.id === source.id)?.remaining, "35.00");
+ const cashAfterCredit = await request<{ totalRevenue: number }>(cashReport);
+ assert.equal(cashAfterCredit.totalRevenue, afterApproval.totalRevenue);
+ await expectStatus(await post(`/api/accounting/journals/${postedInvoiceId}/reverse`), 409, "Require linked receipts and credits to be resolved");
+ await expectStatus(await post(`/api/accounting/journals/${paymentPosting}/reverse`), 201, "Reverse the cash receipt");
+ const afterReceiptReversal = await request<{ totalRevenue: number }>(cashReport);
+ assert.equal(afterReceiptReversal.totalRevenue, beforeCash.totalRevenue);
+ await expectStatus(await post(`/api/accounting/journals/${postedInvoiceId}/reverse`), 409, "Require linked credits to be reversed");
+ await expectStatus(await post(`/api/accounting/journals/${credit.journalEntryId}/reverse`), 201, "Reverse the credit and restore availability");
+ const afterReversal = await request<typeof balancesBeforeCredit>(paymentRoute);
+ assert.equal(afterReversal.balances.find((balance) => balance.id === source.id)?.remaining, "105.00");
+
  // Restore the ledger amounts expected by later regression checks.
  for (const id of [postedInvoices[0].journalEntryId, billJournal]) {
    await expectStatus(await post(`/api/accounting/journals/${id}/reverse`, { entryDate: today }), 201, "Reverse a posted document");

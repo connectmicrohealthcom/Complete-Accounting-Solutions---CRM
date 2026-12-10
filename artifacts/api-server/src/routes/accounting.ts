@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Router, type IRouter } from "express";
 import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
-import { db, accountingPaymentsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
+import { db, accountingCreditsTable, accountingPaymentsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
 import { audit, isCalendarDate, assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
 import { parseTaxRate } from "../services/document-vat";
@@ -204,6 +204,16 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
         if (!await canApprovePayment(tx, actor, req.session.role)) throw new PaymentError("You do not have payment approval permission.", 403);
         await lockPaymentSource(tx, payment.sourceLineId);
         linkedPayment = payment;
+      } else if (original.referenceType === "accounting_credit") {
+        if (req.session.role !== "admin") throw new PaymentError("An administrator must reverse this credit.", 403);
+        const [credit] = await tx.select().from(accountingCreditsTable).where(eq(accountingCreditsTable.journalEntryId, id));
+        if (!credit) throw new PaymentError("Only the original credit journal can be reversed.");
+        await lockPaymentSource(tx, credit.sourceLineId);
+        const [latest] = await tx.select({ id: accountingCreditsTable.id }).from(accountingCreditsTable)
+          .innerJoin(journalEntriesTable, eq(journalEntriesTable.id, accountingCreditsTable.journalEntryId))
+          .where(and(eq(accountingCreditsTable.sourceLineId, credit.sourceLineId), eq(journalEntriesTable.status, "posted")))
+          .orderBy(desc(accountingCreditsTable.id)).limit(1);
+        if (latest?.id !== credit.id) throw new PaymentError("Reverse the more recent credits before reversing this one.");
       } else {
         if ((original.referenceType === "accounting_document" || original.referenceType === "opening_balance") && req.session.role !== "admin") {
           throw new PaymentError("An administrator must reverse this journal.", 403);
@@ -215,7 +225,10 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
         WHERE line.journal_entry_id = ${id} AND bank.reconciliation_status = 'reconciled' LIMIT 1
       `);
       if (matched.rows.length) throw new PaymentError("Remove the bank match before reversing this journal.");
-      const entryDate = new Date().toISOString().slice(0, 10);
+      const now = new Date();
+      const entryDate = original.referenceType === "accounting_credit"
+        ? new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dubai" }).format(now)
+        : now.toISOString().slice(0, 10);
       await assertOpenPeriod(tx, entryDate);
       const lines=await tx.select().from(journalLinesTable).where(eq(journalLinesTable.journalEntryId,id));
       const [reversal]=await tx.insert(journalEntriesTable).values({
