@@ -132,6 +132,9 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
         await lockPaymentSource(tx, payment.sourceLineId);
         linkedPayment = payment;
       } else {
+        if (original.referenceType === "accounting_document" && req.session.role !== "admin") {
+          throw new PaymentError("An administrator must reverse a posted document.", 403);
+        }
         await guardPaymentJournalReversal(tx, id);
       }
       const matched = await tx.execute(sql`
@@ -301,6 +304,31 @@ router.post("/accounting/periods/:id/close", async (req, res) => {
   res.status(result.status).json(result.body);
 });
 
+router.post("/accounting/periods/:id/reopen", async (req, res) => {
+  if (req.session.role !== "admin") {
+    res.status(403).json({ error: "An administrator must reopen this accounting period." });
+    return;
+  }
+  const id = bankId(req.params.id);
+  const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+  if (!id || !reason || reason.length > 240) {
+    res.status(400).json({ error: "Enter a reason of up to 240 characters." });
+    return;
+  }
+  const result = await db.transaction(async (tx) => {
+    await lockPeriodClosing(tx);
+    const [prior] = await tx.select().from(accountingPeriodsTable).where(eq(accountingPeriodsTable.id, id));
+    if (!prior) return { status: 404, body: { error: "Accounting period not found." } };
+    if (prior.status !== "closed") return { status: 409, body: { error: "This accounting period is already open." } };
+    const [reopened] = await tx.update(accountingPeriodsTable)
+      .set({ status: "open", closedAt: null, closedBy: null })
+      .where(eq(accountingPeriodsTable.id, id)).returning();
+    await audit(tx, "reopen", "accounting_period", id, prior, { ...reopened, reason }, req.session.staffId);
+    return { status: 200, body: reopened };
+  });
+  res.status(result.status).json(result.body);
+});
+
 function bankId(value: unknown) {
   if (typeof value !== "number" && typeof value !== "string") return null;
   const id = Number(value);
@@ -334,10 +362,11 @@ router.get("/accounting/bank-accounts", async (_req, res) => {
 });
 
 router.post("/accounting/bank-transactions", async (req, res) => {
-  const { bankAccountId: rawId, transactionDate, description, amount: rawAmount, reference } = req.body ?? {};
+  const { bankAccountId: rawId, transactionDate, description, amount: rawAmount, direction = "deposit", reference } = req.body ?? {};
   const bankAccountId = bankId(rawId);
   const deposit = parseLedgerAmount(rawAmount);
   if (!bankAccountId || !isCalendarDate(transactionDate) || !deposit || deposit.minorUnits <= 0n ||
+      (direction !== "deposit" && direction !== "withdrawal") ||
       typeof description !== "string" || !description.trim() || description.trim().length > 200 ||
       (reference != null && (typeof reference !== "string" || reference.trim().length > 200))) {
     res.status(400).json({ error: "Enter a bank account, date, description, and positive AED amount with up to two decimals." });
@@ -348,7 +377,7 @@ router.post("/accounting/bank-transactions", async (req, res) => {
   if (!account) { res.status(404).json({ error: "Active AED bank account not found." }); return; }
   const [row] = await db.insert(bankTransactionsTable).values({
     bankAccountId, transactionDate, description: description.trim(),
-    amount: deposit.decimal, reference: reference?.trim() || null,
+    amount: direction === "withdrawal" ? `-${deposit.decimal}` : deposit.decimal, reference: reference?.trim() || null,
   }).returning();
   res.status(201).json(row);
 });
@@ -368,9 +397,9 @@ router.get("/accounting/bank-transactions", async (req, res) => {
 
 router.get("/accounting/bank-transactions/:id/matches", async (req, res) => {
   const id = bankId(req.params.id);
-  if (!id) { res.status(400).json({ error: "Invalid bank deposit." }); return; }
+  if (!id) { res.status(400).json({ error: "Invalid bank transaction." }); return; }
   const result = await db.execute(sql`
-    SELECT line.id, entry.id AS "journalId", entry.entry_date AS "entryDate", entry.description, line.debit AS amount
+    SELECT line.id, entry.id AS "journalId", entry.entry_date AS "entryDate", entry.description, ABS(deposit.amount) AS amount
     FROM bank_transactions deposit
     JOIN accounting_bank_accounts bank ON bank.id = deposit.bank_account_id
     JOIN accounts account ON account.id = bank.account_id
@@ -385,7 +414,8 @@ router.get("/accounting/bank-transactions/:id/matches", async (req, res) => {
       )
       AND entry.status = 'posted' AND entry.reversal_of_id IS NULL
       AND entry.entry_date <= deposit.transaction_date
-      AND line.debit > 0 AND line.debit = deposit.amount AND line.credit = 0
+      AND ((deposit.amount > 0 AND line.debit = deposit.amount AND line.credit = 0)
+        OR (deposit.amount < 0 AND line.credit = -deposit.amount AND line.debit = 0))
       AND NOT EXISTS (
         SELECT 1 FROM bank_transactions used_deposit
         WHERE used_deposit.matched_journal_line_id = line.id AND used_deposit.reconciliation_status = 'reconciled'
@@ -398,10 +428,10 @@ router.get("/accounting/bank-transactions/:id/matches", async (req, res) => {
 router.post("/accounting/bank-transactions/:id/reconcile", async (req, res) => {
   const id = bankId(req.params.id);
   const lineId = bankId(req.body?.journalLineId);
-  if (!id || !lineId) { res.status(400).json({ error: "Choose a deposit and a journal line." }); return; }
+  if (!id || !lineId) { res.status(400).json({ error: "Choose a bank transaction and a journal line." }); return; }
   const result = await db.transaction(async (tx) => {
     const [deposit] = await tx.select().from(bankTransactionsTable).where(eq(bankTransactionsTable.id, id)).for("update");
-    if (!deposit) return { code: 404, body: { error: "Bank deposit not found." } };
+    if (!deposit) return { code: 404, body: { error: "Bank transaction not found." } };
     if (deposit.reconciliationStatus === "reconciled") {
       return deposit.matchedJournalLineId === lineId
         ? { code: 200, body: deposit }
@@ -420,13 +450,14 @@ router.post("/accounting/bank-transactions/:id/reconcile", async (req, res) => {
         WHERE other.account_id = bank.account_id AND other.id <> bank.id AND other.is_active
       )
         AND entry.status = 'posted' AND entry.reversal_of_id IS NULL AND entry.entry_date <= ${deposit.transactionDate}
-        AND line.debit > 0 AND line.debit = ${deposit.amount}::numeric AND line.credit = 0
+        AND ((${deposit.amount}::numeric > 0 AND line.debit = ${deposit.amount}::numeric AND line.credit = 0)
+          OR (${deposit.amount}::numeric < 0 AND line.credit = -(${deposit.amount}::numeric) AND line.debit = 0))
       FOR UPDATE OF entry
     `);
-    if (!eligible.rows.length) return { code: 409, body: { error: "The journal line must be posted to the same bank account and match the deposit amount." } };
+    if (!eligible.rows.length) return { code: 409, body: { error: "The journal line must be posted to the same bank account and match the bank transaction amount and direction." } };
     const [used] = await tx.select({ id: bankTransactionsTable.id }).from(bankTransactionsTable)
       .where(and(eq(bankTransactionsTable.matchedJournalLineId, lineId), eq(bankTransactionsTable.reconciliationStatus, "reconciled"))).limit(1);
-    if (used) return { code: 409, body: { error: "That journal line is already matched to another deposit." } };
+    if (used) return { code: 409, body: { error: "That journal line is already matched to another bank transaction." } };
     const [matched] = await tx.update(bankTransactionsTable).set({ matchedJournalLineId: lineId, reconciliationStatus: "reconciled" })
       .where(eq(bankTransactionsTable.id, id)).returning();
     await audit(tx, "reconcile", "bank_transaction", id, deposit, matched, req.session.staffId);
@@ -437,7 +468,7 @@ router.post("/accounting/bank-transactions/:id/reconcile", async (req, res) => {
 
 router.post("/accounting/bank-transactions/:id/unmatch", async (req, res) => {
   const id = bankId(req.params.id);
-  if (!id) { res.status(400).json({ error: "Invalid bank deposit." }); return; }
+  if (!id) { res.status(400).json({ error: "Invalid bank transaction." }); return; }
   const row = await db.transaction(async (tx) => {
     const [prior] = await tx.select().from(bankTransactionsTable).where(eq(bankTransactionsTable.id, id)).for("update");
     if (!prior || prior.reconciliationStatus === "unreconciled") return prior;
@@ -447,7 +478,7 @@ router.post("/accounting/bank-transactions/:id/unmatch", async (req, res) => {
     await audit(tx, "unmatch", "bank_transaction", id, prior, updated, req.session.staffId);
     return updated;
   });
-  if (!row) { res.status(404).json({ error: "Bank deposit not found." }); return; }
+  if (!row) { res.status(404).json({ error: "Bank transaction not found." }); return; }
   res.json(row);
 });
 

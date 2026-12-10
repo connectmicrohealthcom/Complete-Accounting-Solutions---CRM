@@ -50,7 +50,7 @@ export function BankReconciliation({ request, accounts }: {
   const active = banks.data?.filter((bank) => bank.isActive && bank.currency === "AED") ?? [];
   const mapped = accounts.filter((account) => account.isActive && account.type === "asset" && !["1000", "1010", "1100", "1200", "2110"].includes(account.code));
 
-  return <section className="space-y-5" aria-label="Bank deposit reconciliation">
+  return <section className="space-y-5" aria-label="Bank reconciliation">
     <details className="rounded-xl border p-4">
       <summary className="cursor-pointer font-semibold">Set up a bank account</summary>
       <form onSubmit={(event) => submit(event, addBank)} className="mt-4 space-y-3">
@@ -69,7 +69,7 @@ export function BankReconciliation({ request, accounts }: {
     </details>
 
     <form onSubmit={(event) => submit(event, record)} className="space-y-3 rounded-xl border p-4">
-      <h2 className="font-semibold">Record a bank deposit</h2>
+      <h2 className="font-semibold">Record a bank transaction</h2>
       <fieldset disabled={record.isPending} className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-1"><Label htmlFor="deposit-bank">Bank account</Label>
           <select id="deposit-bank" name="bankAccountId" className={selectClass} required defaultValue="">
@@ -77,24 +77,30 @@ export function BankReconciliation({ request, accounts }: {
             {active.map((bank) => <option key={bank.id} value={bank.id}>{bank.name}</option>)}
           </select>
         </div>
-        <div className="space-y-1"><Label htmlFor="deposit-date">Deposit date</Label><Input id="deposit-date" name="transactionDate" type="date" required /></div>
+        <div className="space-y-1"><Label htmlFor="bank-direction">Direction</Label>
+          <select id="bank-direction" name="direction" className={selectClass} defaultValue="deposit">
+            <option value="deposit">Deposit</option>
+            <option value="withdrawal">Withdrawal</option>
+          </select>
+        </div>
+        <div className="space-y-1"><Label htmlFor="deposit-date">Transaction date</Label><Input id="deposit-date" name="transactionDate" type="date" required /></div>
         <div className="space-y-1"><Label htmlFor="deposit-amount">Amount (AED)</Label><Input id="deposit-amount" name="amount" inputMode="decimal" pattern="[0-9]+([.][0-9]{1,2})?" required /></div>
         <div className="space-y-1"><Label htmlFor="deposit-reference">Bank reference (optional)</Label><Input id="deposit-reference" name="reference" maxLength={200} /></div>
         <div className="space-y-1 sm:col-span-2"><Label htmlFor="deposit-description">Description</Label><Input id="deposit-description" name="description" maxLength={200} required /></div>
       </fieldset>
       {(record.error || banks.error) && <p role="alert" className="text-destructive">{(record.error ?? banks.error)?.message}</p>}
-      <Button type="submit" disabled={record.isPending || !active.length}>Record deposit</Button>
+      <Button type="submit" disabled={record.isPending || !active.length}>Record transaction</Button>
     </form>
 
     <div className="space-y-3">
-      <h2 className="font-semibold">Bank deposits</h2>
-      {deposits.isPending && <p role="status">Loading deposits…</p>}
+      <h2 className="font-semibold">Bank transactions</h2>
+      {deposits.isPending && <p role="status">Loading transactions…</p>}
       {deposits.error && <p role="alert">{deposits.error.message}</p>}
-      {deposits.data?.length === 0 && <p className="text-sm text-muted-foreground">No deposits recorded yet.</p>}
+      {deposits.data?.length === 0 && <p className="text-sm text-muted-foreground">No bank transactions recorded yet.</p>}
       {deposits.data?.map((deposit) => <div key={deposit.id} className="space-y-3 rounded-xl border p-4">
         <div className="flex flex-wrap justify-between gap-3">
           <div>
-            <p className="font-medium">{deposit.description} · AED {deposit.amount}</p>
+            <p className="font-medium">{deposit.description} · {deposit.amount.startsWith("-") ? "Withdrawal" : "Deposit"} · AED {deposit.amount.replace(/^-/, "")}</p>
             <p className="text-sm text-muted-foreground">{deposit.transactionDate} · {banks.data?.find((bank) => bank.id === deposit.bankAccountId)?.name ?? "Bank account"}{deposit.reference && ` · ${deposit.reference}`}</p>
           </div>
           {deposit.reconciliationStatus === "reconciled" ? (
@@ -109,7 +115,7 @@ export function BankReconciliation({ request, accounts }: {
           <div className="space-y-2">
             {matches.isPending && <p role="status">Checking the ledger…</p>}
             {matches.error && <p role="alert">{matches.error.message}</p>}
-            {matches.data?.length === 0 && <p className="text-sm text-muted-foreground">No exact match. Review the deposit and its ledger posting.</p>}
+            {matches.data?.length === 0 && <p className="text-sm text-muted-foreground">No exact match. Review the bank transaction and its ledger posting.</p>}
             {!!matches.data?.length && <>
               <Label htmlFor="deposit-match">Matching journal entry</Label>
               <select id="deposit-match" className={selectClass} value={selectedLine} onChange={(event) => setSelectedLine(event.target.value)}>

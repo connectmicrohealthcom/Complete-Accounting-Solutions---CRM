@@ -1,5 +1,10 @@
 # Change Log
 
+## 10 December 2026 — CAS-ACC-009 bank withdrawals and reopening periods
+
+- Compare bank withdrawals to exact credits in the mapped bank account and require a person to confirm every match. Deposits continue to match debits.
+- Allow an administrator to reopen a closed period with a recorded reason. Postings still respect any other closed period covering the date.
+
 ## 10 December 2026 — CAS-ACC-008 VAT and document posting
 
 - Apply one VAT code per AED customer invoice or supplier bill. Capture inclusive or exclusive prices, review rounded amounts, and map input and output VAT to configured ledger accounts.

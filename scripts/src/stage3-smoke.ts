@@ -287,6 +287,24 @@ async function main(){
  await expectStatus(await post(`/api/accounting/journals/${bankJournalId}/reverse`), 201, "Reverse after unmatching");
  assert.equal((await request<unknown[]>(`${banking}/${duplicate}/matches`)).length, 0);
 
+ const bankWithdrawalJournal = await post("/api/accounting/journals", {
+   description: "Dummy payout from bank", entryDate: today,
+   lines: [{ accountId: expenseAccount.id, debit: "74.31" }, { accountId: bankLedger.id, credit: "74.31" }],
+ });
+ await expectStatus(bankWithdrawalJournal, 201, "Post dummy withdrawal ledger entry");
+ const withdrawalJournalId = (await bankWithdrawalJournal.json() as { id: number }).id;
+ const withdrawal = await post(banking, {
+   bankAccountId, transactionDate: today, amount: "74.31", description: "Dummy withdrawal", direction: "withdrawal",
+ });
+ await expectStatus(withdrawal, 201, "Record dummy withdrawal");
+ const withdrawalEntry = await withdrawal.json() as { id: number; amount: string };
+ assert.equal(withdrawalEntry.amount, "-74.31");
+ const withdrawals = await request<Array<{ id: number; journalId: number }>>(`${banking}/${withdrawalEntry.id}/matches`);
+ assert.equal(withdrawals.length, 1);
+ assert.equal(withdrawals[0].journalId, withdrawalJournalId);
+ await expectStatus(await post(`${banking}/${duplicate}/reconcile`, { journalLineId: withdrawals[0].id }), 409, "Reject a withdrawal line for a deposit");
+ await expectStatus(await post(`${banking}/${withdrawalEntry.id}/reconcile`, { journalLineId: withdrawals[0].id }), 200, "Match a withdrawal manually");
+
  const periodInput = { name: `Stage 3 close ${Date.now()}`, startDate: today, endDate: today };
  await expectStatus(await post("/api/accounting/periods", { ...periodInput, startDate: "2000-02-30" }), 400, "Invalid period date");
  const period = await request<{ id: number }>("/api/accounting/periods", { method: "POST", body: JSON.stringify(periodInput) });
@@ -330,6 +348,15 @@ async function main(){
  if ((await request<{ expenses: unknown[] }>("/api/expenses")).expenses.length !== expenseCount) throw new Error("Rejected expense was saved");
  const retry = await request<{ journalEntryId: number }>(`/api/accounting/post-expense/${expenseFixture.id}`, { method: "POST" });
  if (retry.journalEntryId !== expensePosting.journalEntryId) throw new Error("An expense retry must return its original posting, even after reversal and close");
+
+ const reopenPath = `/api/accounting/periods/${period.id}/reopen`;
+ await expectStatus(await fetch(base + reopenPath, {
+   method: "POST", headers: { "Content-Type": "application/json", cookie: managerCookie }, body: JSON.stringify({ reason: "Adjust test period" }),
+ }), 403, "Manager cannot reopen a period without administrator access");
+ await expectStatus(await post(reopenPath, { reason: " " }), 400, "Require a reopening reason");
+ await expectStatus(await post(reopenPath, { reason: "Approve test adjustment" }), 200, "Reopen closed period");
+ await expectStatus(await post("/api/accounting/journals", journalInput), 201, "Post to reopened period");
+ await expectStatus(await post(closePath), 200, "Close previously reopened period");
 
  await request("/api/auth/logout",{method:"POST"});
  console.log("STAGE3_SMOKE_PASS");

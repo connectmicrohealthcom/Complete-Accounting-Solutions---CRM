@@ -44,7 +44,7 @@ export default function Accounting(){
   {tab==="documents" && <AccountingDocumentDrafts request={get} accounts={accounts} isAdmin={user?.role === "admin"} onLedgerChange={load} />}
   {tab==="banking" && <BankReconciliation request={get} accounts={accounts} />}
   {tab==="payments" && <AccountingPayments request={get} onLedgerChange={load} />}
-  {tab==="periods" && <AccountingPeriods request={get} />}
+  {tab==="periods" && <AccountingPeriods request={get} isAdmin={user?.role === "admin"} />}
   {tab==="journals"&&<div className="space-y-3">
    <div className="flex flex-wrap items-center justify-end gap-3">
     {ledgerAccount && <div className="mr-auto flex flex-wrap items-center gap-3">
