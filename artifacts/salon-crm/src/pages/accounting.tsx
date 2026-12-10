@@ -41,7 +41,7 @@ export default function Accounting(){
    }}>{a.name}<span className="sr-only"> journal activity</span></button></td><td className="p-2">AED {a.debit.toFixed(2)}</td><td className="p-2">AED {a.credit.toFixed(2)}</td><td className="p-2">AED {a.balance.toFixed(2)}</td></tr>)}</tbody></table></div><div className="mt-3 text-sm font-medium">Debits AED {(tb?.totalDebit??0).toFixed(2)} · Credits AED {(tb?.totalCredit??0).toFixed(2)}</div></div>
   </div>}
   {tab==="accounts"&&<div className="rounded-xl border overflow-auto"><table className="w-full text-sm"><thead><tr className="border-b text-left"><th className="p-3">Code</th><th className="p-3">Name</th><th className="p-3">Type</th><th className="p-3">Status</th></tr></thead><tbody>{accounts.map(a=><tr key={a.id} className="border-b"><td className="p-3 font-mono">{a.code}</td><td className="p-3">{a.name}</td><td className="p-3 capitalize">{a.type}</td><td className="p-3">{a.isActive?"Active":"Inactive"}</td></tr>)}</tbody></table></div>}
-  {tab==="opening balances" && <OpeningBalancePreview request={get} />}
+  {tab==="opening balances" && <OpeningBalancePreview request={get} isAdmin={user?.role === "admin"} onLedgerChange={load} />}
   {tab==="documents" && <AccountingDocumentDrafts request={get} accounts={accounts} isAdmin={user?.role === "admin"} onLedgerChange={load} />}
   {tab==="banking" && <BankReconciliation request={get} accounts={accounts} />}
   {tab==="payments" && <AccountingPayments request={get} onLedgerChange={load} />}

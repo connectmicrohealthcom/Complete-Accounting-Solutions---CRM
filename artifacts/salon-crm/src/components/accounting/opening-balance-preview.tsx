@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -6,7 +6,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 
 type Preview = {
-  rows: Array<{ row: number; code: string; name: string; debit: string; credit: string }>;
+  rows: Array<{ row: number; code: string; name: string; debit: string; credit: string; detail?: string }>;
   issues: Array<{ row: number; message: string }>;
   debits: string;
   credits: string;
@@ -15,11 +15,15 @@ type Preview = {
 };
 
 export function OpeningBalancePreview({
-  request,
+  request, isAdmin, onLedgerChange,
 }: {
   request: <T>(path: string, options?: RequestInit) => Promise<T>;
+  isAdmin: boolean;
+  onLedgerChange: () => Promise<void>;
 }) {
   const [csv, setCsv] = useState("");
+  const requestKey = useRef("");
+  const [openingDate, setOpeningDate] = useState("");
   const [fileError, setFileError] = useState("");
   const preview = useMutation({
     mutationFn: (content: string) =>
@@ -30,9 +34,21 @@ export function OpeningBalancePreview({
       }),
   });
 
+  const postOpening = useMutation({
+    mutationFn: () =>
+      request<{ id: number }>("/api/accounting/opening-balances/post", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ csv, entryDate: openingDate, confirmed: true, requestKey: requestKey.current }),
+      }),
+    onSuccess: onLedgerChange,
+  });
+
   function updateCsv(content: string) {
     setCsv(content);
     preview.reset();
+    postOpening.reset();
+    requestKey.current = "";
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -51,7 +67,7 @@ export function OpeningBalancePreview({
         </div>
         <div className="space-y-1">
           <Label htmlFor="opening-balance-file">Select CSV file</Label>
-          <Input id="opening-balance-file" type="file" accept=".csv,text/csv" disabled={preview.isPending}
+          <Input id="opening-balance-file" type="file" accept=".csv,text/csv" disabled={preview.isPending || postOpening.isPending}
             onChange={async (event) => {
               const file = event.currentTarget.files?.[0];
               if (!file) return;
@@ -70,10 +86,10 @@ export function OpeningBalancePreview({
         <div className="space-y-1">
           <Label htmlFor="opening-balance-csv">CSV contents</Label>
           <p id="opening-balance-format" className="text-sm text-muted-foreground">
-            Use <code>account_code,debit,credit</code>, with one row per active account and no thousands separators.
+            Use <code>account_code,debit,credit</code> with one row per active account. Use <code>account_code,debit,credit,detail</code> to list unpaid invoices or bills separately, with the party and document reference in each detail cell. Enter amounts without thousands separators.
           </p>
           <Textarea id="opening-balance-csv" aria-describedby="opening-balance-format" rows={6}
-            className="font-mono" value={csv} disabled={preview.isPending}
+            className="font-mono" value={csv} disabled={preview.isPending || postOpening.isPending}
             onChange={(event) => updateCsv(event.target.value)} />
         </div>
         {(fileError || preview.error) && <p role="alert" className="text-sm text-destructive">{fileError || preview.error?.message}</p>}
@@ -88,7 +104,7 @@ export function OpeningBalancePreview({
           <p className="text-sm text-muted-foreground">
             Accepted rows total AED {result.debits} debit and AED {result.credits} credit. Difference AED {result.difference}.
           </p>
-          {result.balanced && <p className="text-sm">Opening amounts still require cutover approval and supporting schedules for receivables, payables and inventory.</p>}
+
           {result.issues.length > 0 && (
             <ul className="list-disc space-y-1 pl-5 text-sm text-destructive">
               {result.issues.map(({ row, message }) => <li key={row}>Row {row} · {message}</li>)}
@@ -102,7 +118,7 @@ export function OpeningBalancePreview({
               <tbody>
                 {result.rows.map((row) => (
                   <tr key={row.row} className="border-b">
-                    <td className="py-2">{row.code} · {row.name}</td>
+                    <td className="py-2">{row.code} · {row.name}{row.detail && <p className="text-xs text-muted-foreground">{row.detail}</p>}</td>
                     <td className="text-right tabular-nums">{row.debit}</td>
                     <td className="text-right tabular-nums">{row.credit}</td>
                   </tr>
@@ -110,6 +126,28 @@ export function OpeningBalancePreview({
               </tbody>
             </table>
           </div>}
+          {result.balanced && isAdmin && !postOpening.isSuccess && <form className="space-y-3 border-t pt-3" onSubmit={(event) => {
+            event.preventDefault();
+            requestKey.current ||= crypto.randomUUID();
+            postOpening.mutate();
+          }}>
+            <div className="space-y-1">
+              <Label htmlFor="opening-date">Opening date</Label>
+              <Input id="opening-date" type="date" value={openingDate} required disabled={postOpening.isPending}
+                onChange={(event) => {
+                  setOpeningDate(event.target.value);
+                  requestKey.current = "";
+                  postOpening.reset();
+                }} />
+            </div>
+            <p className="text-sm text-muted-foreground">CAS checks whether this date overlaps with existing ledger postings.</p>
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" required disabled={postOpening.isPending} /> The accountant approved the date, figures and supporting schedules.
+            </label>
+            {postOpening.error && <p role="alert" className="text-sm text-destructive">{postOpening.error.message}</p>}
+            <Button type="submit" disabled={postOpening.isPending || !openingDate}>Post opening balances</Button>
+          </form>}
+          {postOpening.isSuccess && <p role="status" className="text-sm">Opening balances posted in journal #{postOpening.data.id}.</p>}
         </div>
       )}
     </section>

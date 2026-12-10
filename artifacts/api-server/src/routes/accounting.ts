@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Router, type IRouter } from "express";
 import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import { db, accountingPaymentsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
@@ -9,6 +10,10 @@ import { previewOpeningBalances } from "../services/opening-balances";
 import { canApprovePayment, guardPaymentJournalReversal, lockPaymentSource, PaymentError, rejectLegacyControlAllocation } from "../services/accounting-payments";
 
 const router: IRouter = Router();
+
+function openingFingerprint(csv: string, date: string) {
+  return createHash("sha256").update(date).update("\0").update(csv).digest("hex");
+}
 
 function amount(value: unknown) { const n = Number(value); if (!Number.isFinite(n) || n < 0) throw new Error("INVALID_AMOUNT"); return n.toFixed(2); }
 function validateDate(value: unknown) { if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error("INVALID_DATE"); return value; }
@@ -44,6 +49,74 @@ router.post("/accounting/opening-balances/preview", async (req, res) => {
   } catch (error) {
     if (!(error instanceof Error)) throw error;
     res.status(400).json({ error: error.message });
+  }
+});
+
+router.post("/accounting/opening-balances/post", async (req, res) => {
+  if (req.session.role !== "admin") {
+    res.status(403).json({ error: "An administrator must post opening balances." });
+    return;
+  }
+  const { csv, entryDate, confirmed, requestKey } = req.body ?? {};
+  if (typeof csv !== "string" || Buffer.byteLength(csv, "utf8") > 48_000 ||
+      !isCalendarDate(entryDate) || confirmed !== true || typeof requestKey !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestKey)) {
+    res.status(400).json({ error: "Provide a reviewed CSV, an opening date and confirmation." });
+    return;
+  }
+
+  const actor = req.session.staffId!;
+  try {
+    const result = await db.transaction(async (tx) => {
+      await lockPeriodClosing(tx);
+      const [prior] = await tx.select().from(journalEntriesTable)
+        .where(and(eq(journalEntriesTable.referenceType, "opening_balance"), sql`${journalEntriesTable.reversalOfId} IS NULL`)).limit(1);
+      if (prior) {
+        const [log] = await tx.select({ afterData: accountingAuditLogTable.afterData }).from(accountingAuditLogTable)
+          .where(and(eq(accountingAuditLogTable.entityId, prior.id), eq(accountingAuditLogTable.entityType, "opening_balance"),
+            eq(accountingAuditLogTable.action, "post"))).limit(1);
+        const replay = log?.afterData ? JSON.parse(log.afterData) as { requestKey?: string; fingerprint?: string } : null;
+        if (prior.createdBy === actor && replay?.requestKey === requestKey &&
+            replay.fingerprint === openingFingerprint(csv, entryDate)) return { status: 200, body: prior };
+        return { status: 409, body: { error: "Opening balances were already posted. Use an adjustment journal for corrections." } };
+      }
+
+      await assertOpenPeriod(tx, entryDate);
+      const [history] = await tx.select({ id: journalEntriesTable.id }).from(journalEntriesTable)
+        .where(and(lte(journalEntriesTable.entryDate, entryDate), inArray(journalEntriesTable.status, ["posted", "reversed"]))).limit(1);
+      if (history) return { status: 409, body: { error: "CAS already has postings on or before this date. Reconcile them with the accountant before cutover." } };
+
+      const accounts = await tx.select().from(accountsTable).for("share");
+      let preview;
+      try {
+        preview = previewOpeningBalances(csv, accounts);
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        return { status: 400, body: { error: error.message } };
+      }
+      if (!preview.balanced || preview.rows.length < 2) {
+        return { status: 400, body: { error: "Post a balanced CSV with at least two valid rows." } };
+      }
+      if (preview.rows.some((row) => (row.code === "1100" && (Number(row.debit) === 0 || !row.detail)) ||
+          (row.code === "2000" && (Number(row.credit) === 0 || !row.detail)))) {
+        return { status: 400, body: { error: "List each unpaid invoice as a receivable debit and each unpaid bill as a payable credit. Include the party and document reference in the detail column." } };
+      }
+
+      const accountIds = new Map(accounts.map(({ code, id }) => [code, id]));
+      const [entry] = await tx.insert(journalEntriesTable).values({
+        entryDate, description: "Opening balances", source: "opening_balance", referenceType: "opening_balance", createdBy: actor,
+      }).returning();
+      const lines = preview.rows.map(({ code, debit, credit, name, detail }) => ({
+        journalEntryId: entry.id, accountId: accountIds.get(code)!, debit, credit, description: detail || name,
+      }));
+      await tx.insert(journalLinesTable).values(lines);
+      await audit(tx, "post", "opening_balance", entry.id, null, { entry, lines, requestKey, fingerprint: openingFingerprint(csv, entryDate) }, actor);
+      return { status: 201, body: entry };
+    });
+    res.status(result.status).json(result.body);
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "ACCOUNTING_PERIOD_CLOSED") throw error;
+    res.status(409).json({ error: CLOSED_PERIOD_MESSAGE });
   }
 });
 
@@ -132,8 +205,8 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
         await lockPaymentSource(tx, payment.sourceLineId);
         linkedPayment = payment;
       } else {
-        if (original.referenceType === "accounting_document" && req.session.role !== "admin") {
-          throw new PaymentError("An administrator must reverse a posted document.", 403);
+        if ((original.referenceType === "accounting_document" || original.referenceType === "opening_balance") && req.session.role !== "admin") {
+          throw new PaymentError("An administrator must reverse this journal.", 403);
         }
         await guardPaymentJournalReversal(tx, id);
       }

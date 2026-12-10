@@ -12,7 +12,14 @@ function formatMinorUnits(value: bigint) {
 }
 
 function splitCells(line: string) {
-  return line.split(",").map((cell) => cell.trim().replace(/^"([^"]*)"$/, "$1").trim());
+  const cells: string[] = [];
+  const field = /[ \t]*(?:"((?:[^"]|"")*)"[ \t]*|([^",]*))(,|$)/y;
+  for (;;) {
+    const match = field.exec(line);
+    if (!match) return [];
+    cells.push((match[1]?.replace(/""/g, '"') ?? match[2]).trim());
+    if (match[3] === "") return cells;
+  }
 }
 
 export function previewOpeningBalances(csv: string, accounts: LedgerAccount[]) {
@@ -20,8 +27,10 @@ export function previewOpeningBalances(csv: string, accounts: LedgerAccount[]) {
     .map((line, index) => ({ line, row: index + 1 }))
     .filter(({ line }) => line.trim());
   const header = lines.shift();
-  if (!header || splitCells(header.line).join(",").toLowerCase() !== "account_code,debit,credit") {
-    throw new Error("Use the CSV header account_code,debit,credit.");
+  const columns = header && splitCells(header.line).join(",").toLowerCase();
+  const detailed = columns === "account_code,debit,credit,detail";
+  if (!detailed && columns !== "account_code,debit,credit") {
+    throw new Error("Use account_code,debit,credit with an optional fourth detail column.");
   }
   if (lines.length < 1 || lines.length > 500) {
     throw new Error("Provide between 1 and 500 balance rows.");
@@ -29,25 +38,31 @@ export function previewOpeningBalances(csv: string, accounts: LedgerAccount[]) {
 
   const chart = new Map(accounts.map((account) => [account.code, account]));
   const seen = new Set<string>();
-  const rows: Array<{ row: number; code: string; name: string; debit: string; credit: string }> = [];
+  const rows: Array<{ row: number; code: string; name: string; debit: string; credit: string; detail?: string }> = [];
   const issues: Array<{ row: number; message: string }> = [];
   let debits = 0n;
   let credits = 0n;
 
   for (const { line, row } of lines) {
     const cells = splitCells(line);
-    if (cells.length !== 3 || !cells[0]) {
-      issues.push({ row, message: "Enter an account code, a debit cell and a credit cell." });
+    if (cells.length !== (detailed ? 4 : 3) || !cells[0]) {
+      issues.push({ row, message: "Enter one cell for each column in the header." });
       continue;
     }
-    const [code, debitCell, creditCell] = cells;
+    const [code, debitCell, creditCell, detail] = cells;
+    const controlAccount = code === "1100" || code === "2000";
+    const identity = controlAccount && detail ? `${code}:${detail.toLowerCase()}` : code;
+    if (detail && detail.length > 160) {
+      issues.push({ row, message: "Keep the balance detail to 160 characters." });
+      continue;
+    }
     const account = chart.get(code);
     if (!account?.isActive) {
       issues.push({ row, message: "Use an existing, active account code." });
       continue;
     }
-    if (seen.has(code)) {
-      issues.push({ row, message: "Use one balance row per account code." });
+    if (seen.has(identity)) {
+      issues.push({ row, message: "Use one row per account, or a unique invoice or bill reference for each receivable or payable." });
       continue;
     }
     const debit = parseLedgerAmount(debitCell || "0");
@@ -57,10 +72,10 @@ export function previewOpeningBalances(csv: string, accounts: LedgerAccount[]) {
       continue;
     }
 
-    seen.add(code);
+    seen.add(identity);
     debits += debit.minorUnits;
     credits += credit.minorUnits;
-    rows.push({ row, code, name: account.name, debit: debit.decimal, credit: credit.decimal });
+    rows.push({ row, code, name: account.name, debit: debit.decimal, credit: credit.decimal, ...(detail ? { detail } : {}) });
   }
 
   return {

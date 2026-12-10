@@ -358,6 +358,35 @@ async function main(){
  await expectStatus(await post("/api/accounting/journals", journalInput), 201, "Post to reopened period");
  await expectStatus(await post(closePath), 200, "Close previously reopened period");
 
+ const openingPath = "/api/accounting/opening-balances/post";
+ const openingDate = "1995-01-01";
+ const openingInput = {
+   requestKey: randomUUID(), entryDate: openingDate, confirmed: true,
+   csv: 'account_code,debit,credit,detail\n1000,100,,\n1100,10,,Customer A invoice 123\n1100,15,,Customer B invoice 456\n2000,,25,"Vendor A, bill 321"\n3000,,100,',
+ };
+ await expectStatus(await fetch(base + openingPath, {
+   method: "POST", headers: { "Content-Type": "application/json", cookie: managerCookie }, body: JSON.stringify(openingInput),
+ }), 403, "Restrict opening balances to administrators");
+ await expectStatus(await post(openingPath, { ...openingInput, confirmed: false }), 400, "Require cutover confirmation");
+ const undetailed = { ...openingInput, csv: "account_code,debit,credit\n1100,25,\n3000,,25" };
+ await expectStatus(await post(openingPath, undetailed), 400, "Require a separate detail for opening invoices");
+ await expectStatus(await post(openingPath, { ...openingInput, entryDate: today }), 409, "Protect closed periods from opening balance postings");
+ const later = new Date(Date.now() + 2 * 86_400_000).toISOString().slice(0, 10);
+ await expectStatus(await post(openingPath, { ...openingInput, entryDate: later }), 409, "Reject opening balances overlapping existing history");
+
+ const openingAttempts = await Promise.all([post(openingPath, openingInput), post(openingPath, openingInput)]);
+ assert.deepEqual(openingAttempts.map((response) => response.status).sort(), [200, 201]);
+ const [postedOpening, replayOpening] = await Promise.all(openingAttempts.map((response) => response.json() as Promise<{ id: number }>));
+ assert.equal(postedOpening.id, replayOpening.id);
+ await expectStatus(await post(openingPath, { ...openingInput, requestKey: randomUUID() }), 409, "Reject another opening journal");
+ const openingJournals = await request<Array<{ entry: { id: number }; lines: Array<{ description: string }> }>>(`/api/accounting/journals?from=${openingDate}&to=${openingDate}`);
+ assert.deepEqual(openingJournals.map(({ entry }) => entry.id), [postedOpening.id]);
+ assert.ok(openingJournals[0].lines.some((line) => line.description === "Customer B invoice 456"));
+ assert.ok(openingJournals[0].lines.some((line) => line.description === "Vendor A, bill 321"));
+ const openedBalances = await request<{ balances: Array<{ journalId: number; remaining: string }> }>("/api/accounting/payments");
+ const balances = openedBalances.balances.filter((balance) => balance.journalId === postedOpening.id);
+ assert.deepEqual(balances.map((balance) => balance.remaining).sort(), ["10.00", "15.00", "25.00"]);
+
  await request("/api/auth/logout",{method:"POST"});
  console.log("STAGE3_SMOKE_PASS");
 }

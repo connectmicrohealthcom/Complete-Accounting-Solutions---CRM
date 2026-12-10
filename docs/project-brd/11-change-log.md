@@ -1,5 +1,11 @@
 # Change Log
 
+## 10 December 2026 — CAS-ACC-011 opening balance import
+
+- Preview and post a balanced AED opening journal on an accountant-approved date. Require an administrator and record the confirmation in the accounting audit trail.
+- Use an optional CSV detail column to identify each unpaid invoice and bill separately. Their balances are available in Payments.
+- Reject closed dates, overlaps with earlier or same-day posted entries and repeat imports with a different request. This workflow is for a clean opening ledger. Existing CAS ledger history needs reconciliation before any live cutover.
+
 ## 10 December 2026 — CAS-ACC-010 accrual statements
 
 - Add a Statements tab with date ranges for profit and loss and an as-of date for the balance sheet. Display revenue, expenses, assets, liabilities, equity and unclosed profit.
