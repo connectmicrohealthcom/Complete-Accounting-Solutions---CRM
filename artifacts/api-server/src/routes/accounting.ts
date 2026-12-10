@@ -3,6 +3,7 @@ import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
 import { db, accountingPaymentsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
 import { audit, isCalendarDate, assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
+import { parseTaxRate } from "../services/document-vat";
 import { previewOpeningBalances } from "../services/opening-balances";
 
 import { canApprovePayment, guardPaymentJournalReversal, lockPaymentSource, PaymentError, rejectLegacyControlAllocation } from "../services/accounting-payments";
@@ -129,15 +130,18 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
         if (!payment || payment.status !== "approved") throw new PaymentError("Only the original approved payment journal can be reversed.");
         if (!await canApprovePayment(tx, actor, req.session.role)) throw new PaymentError("You do not have payment approval permission.", 403);
         await lockPaymentSource(tx, payment.sourceLineId);
-        const matched = await tx.execute(sql`
-          SELECT bank.id FROM bank_transactions bank JOIN journal_lines line ON line.id = bank.matched_journal_line_id
-          WHERE line.journal_entry_id = ${id} AND bank.reconciliation_status = 'reconciled' LIMIT 1
-        `);
-        if (matched.rows.length) throw new PaymentError("Resolve the bank reconciliation before reversing this payment.");
         linkedPayment = payment;
       } else {
+        if (original.referenceType === "accounting_document" && req.session.role !== "admin") {
+          throw new PaymentError("An administrator must reverse a posted document.", 403);
+        }
         await guardPaymentJournalReversal(tx, id);
       }
+      const matched = await tx.execute(sql`
+        SELECT bank.id FROM bank_transactions bank JOIN journal_lines line ON line.id = bank.matched_journal_line_id
+        WHERE line.journal_entry_id = ${id} AND bank.reconciliation_status = 'reconciled' LIMIT 1
+      `);
+      if (matched.rows.length) throw new PaymentError("Remove the bank match before reversing this journal.");
       const entryDate = new Date().toISOString().slice(0, 10);
       await assertOpenPeriod(tx, entryDate);
       const lines=await tx.select().from(journalLinesTable).where(eq(journalLinesTable.journalEntryId,id));
@@ -211,14 +215,33 @@ router.get("/accounting/tax-codes", async(_req,res)=>{
   res.json(await db.select().from(taxCodesTable).orderBy(taxCodesTable.code));
 });
 
-router.post("/accounting/tax-codes", async(req,res)=>{
-  const {code,name,rate,outputAccountId,inputAccountId}=req.body;
-  if(!code||!name||rate==null||Number(rate)<0){res.status(400).json({error:"Valid tax code, name and rate are required"});return;}
-  const [row]=await db.insert(taxCodesTable).values({code,name,rate:String(rate),outputAccountId:outputAccountId?Number(outputAccountId):null,inputAccountId:inputAccountId?Number(inputAccountId):null}).returning();
-  res.status(201).json(row);
+router.post("/accounting/tax-codes", async (req, res) => {
+  if (req.session.role !== "admin") {
+    res.status(403).json({ error: "An administrator must configure VAT codes." });
+    return;
+  }
+  const { code, name, rate, outputAccountId, inputAccountId } = req.body ?? {};
+  if (typeof code !== "string" || !/^[A-Z0-9_]{1,20}$/.test(code) || typeof name !== "string" ||
+      !name.trim() || name.length > 80 || typeof rate !== "string" || parseTaxRate(rate) === null ||
+      !Number.isInteger(outputAccountId) || !Number.isInteger(inputAccountId) ||
+      outputAccountId <= 0 || inputAccountId <= 0 || outputAccountId > 2147483647 || inputAccountId > 2147483647) {
+    res.status(400).json({ error: "Enter a unique VAT code, name, rate from 0 to 100, and both VAT accounts." });
+    return;
+  }
+  const result = await db.transaction(async (tx) => {
+    const accounts = await tx.select().from(accountsTable).where(inArray(accountsTable.id, [outputAccountId, inputAccountId])).for("share");
+    if (!accounts.some((account) => account.id === outputAccountId && account.type === "liability" && account.isActive && account.code !== "2000") ||
+        !accounts.some((account) => account.id === inputAccountId && account.type === "asset" && account.isActive && account.code !== "1100")) {
+      return { status: 400, body: { error: "Select an active input VAT asset and output VAT liability account." } };
+    }
+    const [row] = await tx.insert(taxCodesTable).values({ code, name: name.trim(), rate, outputAccountId, inputAccountId })
+      .onConflictDoNothing({ target: taxCodesTable.code }).returning();
+    if (!row) return { status: 409, body: { error: "This VAT code already exists." } };
+    await audit(tx, "create", "tax_code", row.id, null, row, req.session.staffId);
+    return { status: 201, body: row };
+  });
+  res.status(result.status).json(result.body);
 });
-
-
 
 router.post("/accounting/periods", async (req, res) => {
   const { name, startDate, endDate } = req.body;
@@ -281,27 +304,182 @@ router.post("/accounting/periods/:id/close", async (req, res) => {
   res.status(result.status).json(result.body);
 });
 
-router.post("/accounting/bank-accounts",async(req,res)=>{
-  const {name,accountId,currency="AED"}=req.body;if(!name||!accountId){res.status(400).json({error:"name and accountId required"});return;}
-  const [row]=await db.insert(bankAccountsTable).values({name,accountId:Number(accountId),currency}).returning();res.status(201).json(row);
+router.post("/accounting/periods/:id/reopen", async (req, res) => {
+  if (req.session.role !== "admin") {
+    res.status(403).json({ error: "An administrator must reopen this accounting period." });
+    return;
+  }
+  const id = bankId(req.params.id);
+  const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+  if (!id || !reason || reason.length > 240) {
+    res.status(400).json({ error: "Enter a reason of up to 240 characters." });
+    return;
+  }
+  const result = await db.transaction(async (tx) => {
+    await lockPeriodClosing(tx);
+    const [prior] = await tx.select().from(accountingPeriodsTable).where(eq(accountingPeriodsTable.id, id));
+    if (!prior) return { status: 404, body: { error: "Accounting period not found." } };
+    if (prior.status !== "closed") return { status: 409, body: { error: "This accounting period is already open." } };
+    const [reopened] = await tx.update(accountingPeriodsTable)
+      .set({ status: "open", closedAt: null, closedBy: null })
+      .where(eq(accountingPeriodsTable.id, id)).returning();
+    await audit(tx, "reopen", "accounting_period", id, prior, { ...reopened, reason }, req.session.staffId);
+    return { status: 200, body: reopened };
+  });
+  res.status(result.status).json(result.body);
 });
-router.get("/accounting/bank-accounts",async(_req,res)=>res.json(await db.select().from(bankAccountsTable)));
-router.post("/accounting/bank-transactions",async(req,res)=>{
-  const {bankAccountId,transactionDate,description,amount:rawAmount,reference}=req.body;
-  try{const [row]=await db.insert(bankTransactionsTable).values({bankAccountId:Number(bankAccountId),transactionDate:validateDate(transactionDate),description,amount:amount(rawAmount),reference}).returning();res.status(201).json(row);}
-  catch(e){res.status(400).json({error:e instanceof Error?e.message:"Invalid bank transaction"});}
+
+function bankId(value: unknown) {
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  const id = Number(value);
+  return Number.isInteger(id) && id > 0 && id <= 2147483647 ? id : null;
+}
+
+router.post("/accounting/bank-accounts", async (req, res) => {
+  const { name, accountId: rawId, currency = "AED" } = req.body ?? {};
+  const accountId = bankId(rawId);
+  if (!accountId || typeof name !== "string" || !name.trim() || name.trim().length > 100 || currency !== "AED") {
+    res.status(400).json({ error: "Enter a bank account name and choose an AED ledger account." });
+    return;
+  }
+  const result = await db.transaction(async (tx) => {
+    const [account] = await tx.select().from(accountsTable).where(eq(accountsTable.id, accountId)).for("update");
+    if (!account?.isActive || account.type !== "asset" || ["1000", "1010", "1100", "1200", "2110"].includes(account.code)) {
+      return { code: 400, body: { error: "Choose an active bank ledger account." } };
+    }
+    const [existing] = await tx.select().from(bankAccountsTable).where(and(
+      eq(bankAccountsTable.accountId, accountId), eq(bankAccountsTable.isActive, true),
+    ));
+    if (existing) return { code: 409, body: { error: "This ledger account is already mapped to a bank." } };
+    const [bank] = await tx.insert(bankAccountsTable).values({ name: name.trim(), accountId, currency }).returning();
+    return { code: 201, body: bank };
+  });
+  res.status(result.code).json(result.body);
 });
-router.get("/accounting/bank-transactions",async(req,res)=>{
-  const {bankAccountId,status}=req.query as Record<string,string>;const conditions:any[]=[];
-  if(bankAccountId)conditions.push(eq(bankTransactionsTable.bankAccountId,Number(bankAccountId)));if(status)conditions.push(eq(bankTransactionsTable.reconciliationStatus,status as any));
-  res.json(await db.select().from(bankTransactionsTable).where(conditions.length?and(...conditions):undefined).orderBy(desc(bankTransactionsTable.transactionDate)));
+
+router.get("/accounting/bank-accounts", async (_req, res) => {
+  res.json(await db.select().from(bankAccountsTable).orderBy(bankAccountsTable.name));
 });
-router.post("/accounting/bank-transactions/:id/reconcile",async(req,res)=>{
-  const id=Number(req.params.id), journalLineId=Number(req.body.journalLineId);
-  const [line]=await db.select().from(journalLinesTable).where(eq(journalLinesTable.id,journalLineId));
-  if(!line){res.status(404).json({error:"Journal line not found"});return;}
-  const [row]=await db.update(bankTransactionsTable).set({reconciliationStatus:"reconciled",matchedJournalLineId:journalLineId}).where(eq(bankTransactionsTable.id,id)).returning();
-  if(!row){res.status(404).json({error:"Bank transaction not found"});return;}res.json(row);
+
+router.post("/accounting/bank-transactions", async (req, res) => {
+  const { bankAccountId: rawId, transactionDate, description, amount: rawAmount, direction = "deposit", reference } = req.body ?? {};
+  const bankAccountId = bankId(rawId);
+  const deposit = parseLedgerAmount(rawAmount);
+  if (!bankAccountId || !isCalendarDate(transactionDate) || !deposit || deposit.minorUnits <= 0n ||
+      (direction !== "deposit" && direction !== "withdrawal") ||
+      typeof description !== "string" || !description.trim() || description.trim().length > 200 ||
+      (reference != null && (typeof reference !== "string" || reference.trim().length > 200))) {
+    res.status(400).json({ error: "Enter a bank account, date, description, and positive AED amount with up to two decimals." });
+    return;
+  }
+  const [account] = await db.select().from(bankAccountsTable)
+    .where(and(eq(bankAccountsTable.id, bankAccountId), eq(bankAccountsTable.isActive, true), eq(bankAccountsTable.currency, "AED")));
+  if (!account) { res.status(404).json({ error: "Active AED bank account not found." }); return; }
+  const [row] = await db.insert(bankTransactionsTable).values({
+    bankAccountId, transactionDate, description: description.trim(),
+    amount: direction === "withdrawal" ? `-${deposit.decimal}` : deposit.decimal, reference: reference?.trim() || null,
+  }).returning();
+  res.status(201).json(row);
+});
+
+router.get("/accounting/bank-transactions", async (req, res) => {
+  const { bankAccountId, status } = req.query;
+  const id = bankAccountId === undefined ? null : bankId(bankAccountId);
+  if ((bankAccountId !== undefined && !id) ||
+      (status !== undefined && status !== "unreconciled" && status !== "reconciled")) {
+    res.status(400).json({ error: "Choose a valid bank account and match status." }); return;
+  }
+  res.json(await db.select().from(bankTransactionsTable).where(and(
+    id === null ? undefined : eq(bankTransactionsTable.bankAccountId, id),
+    status === undefined ? undefined : eq(bankTransactionsTable.reconciliationStatus, status),
+  )).orderBy(desc(bankTransactionsTable.transactionDate), desc(bankTransactionsTable.id)));
+});
+
+router.get("/accounting/bank-transactions/:id/matches", async (req, res) => {
+  const id = bankId(req.params.id);
+  if (!id) { res.status(400).json({ error: "Invalid bank transaction." }); return; }
+  const result = await db.execute(sql`
+    SELECT line.id, entry.id AS "journalId", entry.entry_date AS "entryDate", entry.description, ABS(deposit.amount) AS amount
+    FROM bank_transactions deposit
+    JOIN accounting_bank_accounts bank ON bank.id = deposit.bank_account_id
+    JOIN accounts account ON account.id = bank.account_id
+    JOIN journal_lines line ON line.account_id = bank.account_id
+    JOIN journal_entries entry ON entry.id = line.journal_entry_id
+    WHERE deposit.id = ${id} AND deposit.reconciliation_status = 'unreconciled'
+      AND bank.is_active AND bank.currency = 'AED' AND account.is_active AND account.type = 'asset'
+      AND account.code NOT IN ('1000', '1010', '1100', '1200', '2110')
+      AND NOT EXISTS (
+        SELECT 1 FROM accounting_bank_accounts other
+        WHERE other.account_id = bank.account_id AND other.id <> bank.id AND other.is_active
+      )
+      AND entry.status = 'posted' AND entry.reversal_of_id IS NULL
+      AND entry.entry_date <= deposit.transaction_date
+      AND ((deposit.amount > 0 AND line.debit = deposit.amount AND line.credit = 0)
+        OR (deposit.amount < 0 AND line.credit = -deposit.amount AND line.debit = 0))
+      AND NOT EXISTS (
+        SELECT 1 FROM bank_transactions used_deposit
+        WHERE used_deposit.matched_journal_line_id = line.id AND used_deposit.reconciliation_status = 'reconciled'
+      )
+    ORDER BY entry.entry_date DESC, line.id DESC
+  `);
+  res.json(result.rows);
+});
+
+router.post("/accounting/bank-transactions/:id/reconcile", async (req, res) => {
+  const id = bankId(req.params.id);
+  const lineId = bankId(req.body?.journalLineId);
+  if (!id || !lineId) { res.status(400).json({ error: "Choose a bank transaction and a journal line." }); return; }
+  const result = await db.transaction(async (tx) => {
+    const [deposit] = await tx.select().from(bankTransactionsTable).where(eq(bankTransactionsTable.id, id)).for("update");
+    if (!deposit) return { code: 404, body: { error: "Bank transaction not found." } };
+    if (deposit.reconciliationStatus === "reconciled") {
+      return deposit.matchedJournalLineId === lineId
+        ? { code: 200, body: deposit }
+        : { code: 409, body: { error: "Remove the existing match before selecting another journal line." } };
+    }
+    const eligible = await tx.execute(sql`
+      SELECT entry.id FROM journal_lines line
+      JOIN journal_entries entry ON entry.id = line.journal_entry_id
+      JOIN accounting_bank_accounts bank ON bank.account_id = line.account_id
+      JOIN accounts account ON account.id = bank.account_id
+      WHERE line.id = ${lineId} AND bank.id = ${deposit.bankAccountId}
+        AND bank.is_active AND bank.currency = 'AED' AND account.is_active AND account.type = 'asset'
+        AND account.code NOT IN ('1000', '1010', '1100', '1200', '2110')
+      AND NOT EXISTS (
+        SELECT 1 FROM accounting_bank_accounts other
+        WHERE other.account_id = bank.account_id AND other.id <> bank.id AND other.is_active
+      )
+        AND entry.status = 'posted' AND entry.reversal_of_id IS NULL AND entry.entry_date <= ${deposit.transactionDate}
+        AND ((${deposit.amount}::numeric > 0 AND line.debit = ${deposit.amount}::numeric AND line.credit = 0)
+          OR (${deposit.amount}::numeric < 0 AND line.credit = -(${deposit.amount}::numeric) AND line.debit = 0))
+      FOR UPDATE OF entry
+    `);
+    if (!eligible.rows.length) return { code: 409, body: { error: "The journal line must be posted to the same bank account and match the bank transaction amount and direction." } };
+    const [used] = await tx.select({ id: bankTransactionsTable.id }).from(bankTransactionsTable)
+      .where(and(eq(bankTransactionsTable.matchedJournalLineId, lineId), eq(bankTransactionsTable.reconciliationStatus, "reconciled"))).limit(1);
+    if (used) return { code: 409, body: { error: "That journal line is already matched to another bank transaction." } };
+    const [matched] = await tx.update(bankTransactionsTable).set({ matchedJournalLineId: lineId, reconciliationStatus: "reconciled" })
+      .where(eq(bankTransactionsTable.id, id)).returning();
+    await audit(tx, "reconcile", "bank_transaction", id, deposit, matched, req.session.staffId);
+    return { code: 200, body: matched };
+  });
+  res.status(result.code).json(result.body);
+});
+
+router.post("/accounting/bank-transactions/:id/unmatch", async (req, res) => {
+  const id = bankId(req.params.id);
+  if (!id) { res.status(400).json({ error: "Invalid bank transaction." }); return; }
+  const row = await db.transaction(async (tx) => {
+    const [prior] = await tx.select().from(bankTransactionsTable).where(eq(bankTransactionsTable.id, id)).for("update");
+    if (!prior || prior.reconciliationStatus === "unreconciled") return prior;
+    const [updated] = await tx.update(bankTransactionsTable)
+      .set({ matchedJournalLineId: null, reconciliationStatus: "unreconciled" })
+      .where(eq(bankTransactionsTable.id, id)).returning();
+    await audit(tx, "unmatch", "bank_transaction", id, prior, updated, req.session.staffId);
+    return updated;
+  });
+  if (!row) { res.status(404).json({ error: "Bank transaction not found." }); return; }
+  res.json(row);
 });
 
 router.post("/accounting/counterparties",async(req,res)=>{

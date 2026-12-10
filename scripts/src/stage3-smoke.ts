@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
 import pg from "pg";
 import { smokeAccountingPayments } from "./stage3-payments-smoke";
@@ -61,6 +63,96 @@ async function main(){
  }
 
  const today=new Date().toISOString().slice(0,10);
+ const draftsPath = "/api/accounting/document-drafts";
+ const invoiceInput = {
+   requestKey: randomUUID(),
+   kind: "customer_invoice",
+   heading: "Customer invoice review",
+   partyName: "Dummy customer",
+   documentDate: today,
+   dueDate: today,
+   lines: [{ description: "Service", amount: "12.10" }, { description: "Second service", amount: "0.99" }],
+ };
+ const ledgerBeforeDrafts = (await request<unknown[]>("/api/accounting/journals")).length;
+ const created = await post(draftsPath, invoiceInput);
+ await expectStatus(created, 201, "Create customer invoice draft");
+ const invoice = await created.json() as { id: number; version: number; subtotal: string };
+ assert.equal(invoice.subtotal, "13.09");
+ const replayed = await post(draftsPath, invoiceInput);
+ await expectStatus(replayed, 200, "Replay creates no duplicate draft");
+ assert.equal((await replayed.json() as { id: number }).id, invoice.id);
+ await expectStatus(await post(draftsPath, {
+   ...invoiceInput, requestKey: randomUUID(), kind: "supplier_bill",
+   lines: [{ description: "Supply", amount: "5.001" }],
+ }), 400, "Reject sub-cent draft amount");
+ const bill = await post(draftsPath, {
+   ...invoiceInput, requestKey: randomUUID(), kind: "supplier_bill", heading: "Supplier bill review", partyName: "Dummy supplier",
+ });
+ await expectStatus(bill, 201, "Create supplier bill draft");
+ const editDraft = () => fetch(`${base}${draftsPath}/${invoice.id}`, {
+   method: "PUT",
+   headers: { "Content-Type": "application/json", cookie },
+   body: JSON.stringify({ ...invoiceInput, version: invoice.version, heading: "Updated draft heading" }),
+ });
+ await expectStatus(await editDraft(), 200, "Edit a draft");
+ await expectStatus(await editDraft(), 409, "Reject stale draft revision");
+ const saved = await request<Array<{ id: number; kind: string; heading: string; version: number }>>(draftsPath);
+ assert.equal(saved.find((item) => item.id === invoice.id)?.heading, "Updated draft heading");
+ assert.equal(saved.find((item) => item.id === invoice.id)?.version, 2);
+ assert.ok(saved.some((item) => item.kind === "supplier_bill"));
+ assert.equal((await request<unknown[]>("/api/accounting/journals")).length, ledgerBeforeDrafts);
+
+ const taxCodes = await request<Array<{ id: number; code: string }>>("/api/accounting/tax-codes");
+ const vatCode = taxCodes.find((code) => code.code === "VAT5")!;
+ const expenseAccount = accounts.find((account) => account.code === "6000")!;
+ const taxable = await post(draftsPath, {
+   ...invoiceInput, requestKey: randomUUID(), taxCodeId: vatCode.id,
+   lines: [{ description: "Service", amount: "100.00" }],
+ });
+ await expectStatus(taxable, 201, "Create VAT-exclusive invoice");
+ type TaxDocument = { id: number; version: number; journalEntryId: number; totals: Record<string, unknown> };
+ const taxableInvoice = await taxable.json() as TaxDocument;
+ assert.deepEqual(taxableInvoice.totals, { net: "100.00", vat: "5.00", total: "105.00", rate: "5.0000", code: "VAT5", requiresRounding: false });
+ const invoicePosting = `${draftsPath}/${taxableInvoice.id}/post`;
+ const postingPayload = { version: taxableInvoice.version, ledgerAccountId: revenue.id };
+ const concurrentPosts = await Promise.all([post(invoicePosting, postingPayload), post(invoicePosting, postingPayload)]);
+ const postedInvoices = [];
+ for (const response of concurrentPosts) {
+   await expectStatus(response, 200, "Post invoice once across concurrent requests");
+   postedInvoices.push(await response.json() as TaxDocument);
+ }
+ assert.equal(postedInvoices[0].journalEntryId, postedInvoices[1].journalEntryId);
+ const inclusive = await post(draftsPath, {
+   ...invoiceInput, requestKey: randomUUID(), kind: "supplier_bill", taxCodeId: vatCode.id, taxMode: "inclusive",
+   lines: [{ description: "Supplies", amount: "10.00" }],
+ });
+ await expectStatus(inclusive, 201, "Create VAT-inclusive bill");
+ const billToPost = await inclusive.json() as TaxDocument;
+ assert.deepEqual(billToPost.totals, { net: "9.52", vat: "0.48", total: "10.00", rate: "5.0000", code: "VAT5", requiresRounding: true });
+ const billPosting = `${draftsPath}/${billToPost.id}/post`;
+ await expectStatus(await post(billPosting, { version: billToPost.version, ledgerAccountId: expenseAccount.id }), 400, "Require review of rounded VAT");
+ const rounded = await request(`${draftsPath}/${billToPost.id}`, {
+   method: "PUT",
+   body: JSON.stringify({ ...billToPost, roundVat: true }),
+ });
+ const billPosted = await post(billPosting, { version: rounded.version, ledgerAccountId: expenseAccount.id });
+ await expectStatus(billPosted, 200, "Post VAT-inclusive supplier bill");
+ const billJournal = (await billPosted.json() as TaxDocument).journalEntryId;
+ const documentJournals = await request<Array<{ entry: { id: number }; lines: Array<{ accountId: number; debit: string; credit: string }> }>>("/api/accounting/journals");
+ for (const [journalId, code, debit, credit] of [
+   [postedInvoices[0].journalEntryId, "2100", "0.00", "5.00"],
+   [billJournal, "2110", "0.48", "0.00"],
+ ] as const) {
+   const journal = documentJournals.find(({ entry }) => entry.id === journalId)!;
+   const vatLine = journal.lines.find(({ accountId }) => accountId === accounts.find((account) => account.code === code)!.id)!;
+   assert.equal(vatLine.debit, debit);
+   assert.equal(vatLine.credit, credit);
+ }
+ // Restore the ledger amounts expected by later regression checks.
+ for (const id of [postedInvoices[0].journalEntryId, billJournal]) {
+   await expectStatus(await post(`/api/accounting/journals/${id}/reverse`, { entryDate: today }), 201, "Reverse a posted document");
+ }
+
  const precision = await fetch(`${base}/api/accounting/journals`, {
    method: "POST",
    headers: { "Content-Type": "application/json", cookie },
@@ -159,6 +251,60 @@ async function main(){
  if (!managerCookie) throw new Error("Payment manager session missing");
  const pendingAtClose = await smokeAccountingPayments(base, cookie, managerCookie, managerRow.rows[0].id, today, accounts);
 
+ const banking = "/api/accounting/bank-transactions";
+ const bankLedger = accounts.find((account) => account.code === "1020");
+ const bankResult = await post("/api/accounting/bank-accounts", { name: "Dummy bank", accountId: bankLedger.id });
+ await expectStatus(bankResult, 201, "Configure dummy bank");
+ const bankAccountId = (await bankResult.json() as { id: number }).id;
+ const bankJournal = await post("/api/accounting/journals", {
+   description: "Dummy paid into bank",
+   entryDate: today,
+   lines: [{ accountId: bankLedger.id, debit: "74.31" }, { accountId: revenue.id, credit: "74.31" }],
+ });
+ await expectStatus(bankJournal, 201, "Post dummy bank ledger entry");
+ const bankJournalId = (await bankJournal.json() as { id: number }).id;
+ async function deposit(amount: string) {
+   const response = await post(banking, { bankAccountId, transactionDate: today, description: "Dummy deposit", amount });
+   await expectStatus(response, 201, "Record dummy bank deposit");
+   return (await response.json() as { id: number }).id;
+ }
+ const exact = await deposit("74.31");
+ const bankDifference = await deposit("74.30");
+ const matches = await request<Array<{ id: number; journalId: number }>>(`${banking}/${exact}/matches`);
+ assert.equal(matches.length, 1);
+ assert.equal(matches[0].journalId, bankJournalId);
+ const journalLineId = matches[0].id;
+ assert.equal((await request<unknown[]>(`${banking}/${bankDifference}/matches`)).length, 0);
+ await expectStatus(await post(`${banking}/${bankDifference}/reconcile`, { journalLineId }), 409, "Reject mismatched amount");
+ const journalCountBeforeMatching = (await request<unknown[]>("/api/accounting/journals")).length;
+ await expectStatus(await post(`${banking}/${exact}/reconcile`, { journalLineId }), 200, "Manual confirmation");
+ await expectStatus(await post(`${banking}/${exact}/reconcile`, { journalLineId }), 200, "Repeat confirmation");
+ const duplicate = await deposit("74.31");
+ await expectStatus(await post(`${banking}/${duplicate}/reconcile`, { journalLineId }), 409, "Reject reuse of a matched journal line");
+ await expectStatus(await post(`/api/accounting/journals/${bankJournalId}/reverse`), 409, "Require unmatching before reversal");
+ assert.equal((await request<unknown[]>("/api/accounting/journals")).length, journalCountBeforeMatching);
+ await expectStatus(await post(`${banking}/${exact}/unmatch`), 200, "Remove a confirmed bank match");
+ await expectStatus(await post(`/api/accounting/journals/${bankJournalId}/reverse`), 201, "Reverse after unmatching");
+ assert.equal((await request<unknown[]>(`${banking}/${duplicate}/matches`)).length, 0);
+
+ const bankWithdrawalJournal = await post("/api/accounting/journals", {
+   description: "Dummy payout from bank", entryDate: today,
+   lines: [{ accountId: expenseAccount.id, debit: "74.31" }, { accountId: bankLedger.id, credit: "74.31" }],
+ });
+ await expectStatus(bankWithdrawalJournal, 201, "Post dummy withdrawal ledger entry");
+ const withdrawalJournalId = (await bankWithdrawalJournal.json() as { id: number }).id;
+ const withdrawal = await post(banking, {
+   bankAccountId, transactionDate: today, amount: "74.31", description: "Dummy withdrawal", direction: "withdrawal",
+ });
+ await expectStatus(withdrawal, 201, "Record dummy withdrawal");
+ const withdrawalEntry = await withdrawal.json() as { id: number; amount: string };
+ assert.equal(withdrawalEntry.amount, "-74.31");
+ const withdrawals = await request<Array<{ id: number; journalId: number }>>(`${banking}/${withdrawalEntry.id}/matches`);
+ assert.equal(withdrawals.length, 1);
+ assert.equal(withdrawals[0].journalId, withdrawalJournalId);
+ await expectStatus(await post(`${banking}/${duplicate}/reconcile`, { journalLineId: withdrawals[0].id }), 409, "Reject a withdrawal line for a deposit");
+ await expectStatus(await post(`${banking}/${withdrawalEntry.id}/reconcile`, { journalLineId: withdrawals[0].id }), 200, "Match a withdrawal manually");
+
  const periodInput = { name: `Stage 3 close ${Date.now()}`, startDate: today, endDate: today };
  await expectStatus(await post("/api/accounting/periods", { ...periodInput, startDate: "2000-02-30" }), 400, "Invalid period date");
  const period = await request<{ id: number }>("/api/accounting/periods", { method: "POST", body: JSON.stringify(periodInput) });
@@ -202,6 +348,15 @@ async function main(){
  if ((await request<{ expenses: unknown[] }>("/api/expenses")).expenses.length !== expenseCount) throw new Error("Rejected expense was saved");
  const retry = await request<{ journalEntryId: number }>(`/api/accounting/post-expense/${expenseFixture.id}`, { method: "POST" });
  if (retry.journalEntryId !== expensePosting.journalEntryId) throw new Error("An expense retry must return its original posting, even after reversal and close");
+
+ const reopenPath = `/api/accounting/periods/${period.id}/reopen`;
+ await expectStatus(await fetch(base + reopenPath, {
+   method: "POST", headers: { "Content-Type": "application/json", cookie: managerCookie }, body: JSON.stringify({ reason: "Adjust test period" }),
+ }), 403, "Manager cannot reopen a period without administrator access");
+ await expectStatus(await post(reopenPath, { reason: " " }), 400, "Require a reopening reason");
+ await expectStatus(await post(reopenPath, { reason: "Approve test adjustment" }), 200, "Reopen closed period");
+ await expectStatus(await post("/api/accounting/journals", journalInput), 201, "Post to reopened period");
+ await expectStatus(await post(closePath), 200, "Close previously reopened period");
 
  await request("/api/auth/logout",{method:"POST"});
  console.log("STAGE3_SMOKE_PASS");

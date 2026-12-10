@@ -20,12 +20,14 @@ type Period = {
 const periodsKey = ["accounting", "periods"] as const;
 
 export function AccountingPeriods({
-  request,
+  request, isAdmin,
 }: {
   request: <T>(path: string, options?: RequestInit) => Promise<T>;
+  isAdmin: boolean;
 }) {
   const queryClient = useQueryClient();
   const [closing, setClosing] = useState<Period | null>(null);
+  const [reopening, setReopening] = useState<Period | null>(null);
   const periods = useQuery({
     queryKey: periodsKey,
     queryFn: () => request<Period[]>("/api/accounting/periods"),
@@ -47,6 +49,17 @@ export function AccountingPeriods({
     onSuccess: async () => {
       await refresh();
       setClosing(null);
+    },
+  });
+
+  const reopen = useMutation({
+    mutationFn: ({ period, reason }: { period: Period; reason: string }) =>
+      request<Period>(`/api/accounting/periods/${period.id}/reopen`, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason }),
+      }),
+    onSuccess: async () => {
+      await refresh();
+      setReopening(null);
     },
   });
 
@@ -99,7 +112,35 @@ export function AccountingPeriods({
             <p className="text-sm text-muted-foreground">{period.startDate} to {period.endDate}</p>
           </div>
           {period.status === "closed" ? (
-            <span className="text-sm font-medium">Closed</span>
+            <div className="flex items-center gap-3">
+              <span className="text-sm font-medium">Closed</span>
+              {isAdmin && <AlertDialog open={reopening?.id === period.id} onOpenChange={(open) => {
+                if (reopen.isPending) return;
+                reopen.reset();
+                setReopening(open ? period : null);
+              }}>
+                <AlertDialogTrigger asChild><Button variant="outline">Reopen period</Button></AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>Reopen {period.name}?</AlertDialogTitle>
+                    <AlertDialogDescription>Reopening allows new postings in this date range unless another closed period covers the posting date.</AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <form className="space-y-3" onSubmit={(event) => {
+                    event.preventDefault();
+                    const reason = String(new FormData(event.currentTarget).get("reason") ?? "");
+                    reopen.mutate({ period, reason });
+                  }}>
+                    <Label htmlFor="period-reopen-reason">Reason for reopening</Label>
+                    <Input id="period-reopen-reason" name="reason" required maxLength={240} />
+                    {reopen.error && <p role="alert" className="text-sm text-destructive">{reopen.error.message}</p>}
+                    <AlertDialogFooter>
+                      <AlertDialogCancel type="button" disabled={reopen.isPending}>Cancel</AlertDialogCancel>
+                      <Button type="submit" disabled={reopen.isPending}>Confirm reopen</Button>
+                    </AlertDialogFooter>
+                  </form>
+                </AlertDialogContent>
+              </AlertDialog>}
+            </div>
           ) : (
             <AlertDialog
               open={closing?.id === period.id}

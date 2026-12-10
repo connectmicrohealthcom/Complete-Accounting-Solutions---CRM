@@ -1,5 +1,36 @@
 # Change Log
 
+## 10 December 2026 — CAS-ACC-010 accrual statements
+
+- Add a Statements tab with date ranges for profit and loss and an as-of date for the balance sheet. Display revenue, expenses, assets, liabilities, equity and unclosed profit.
+- Use the posted ledger, including reversals on their effective dates. Cash-basis statements require separate receipt and payment recognition rules.
+
+## 10 December 2026 — CAS-ACC-009 bank withdrawals and reopening periods
+
+- Compare bank withdrawals to exact credits in the mapped bank account and require a person to confirm every match. Deposits continue to match debits.
+- Allow an administrator to reopen a closed period with a recorded reason. Postings still respect any other closed period covering the date.
+
+## 10 December 2026 — CAS-ACC-008 VAT and document posting
+
+- Apply one VAT code per AED customer invoice or supplier bill. Capture inclusive or exclusive prices, review rounded amounts, and map input and output VAT to configured ledger accounts.
+- Post the reviewed draft as a balanced journal in an open period. Posting locks the draft, records the actor and makes the receivable or payable available for full or partial payments. A retry returns the original journal.
+- Posting records the document internally. Tax invoice issuance, statutory credit notes, VAT filing and delivery through a UAE accredited service provider are separate from this workflow.
+
+## 10 December 2026 — CAS-ACC-006 invoice and supplier bill drafts
+
+- Add a Documents tab to create and edit customer invoice and supplier bill drafts, including custom headings, dates, references and exact AED line amounts.
+- Record edits in the accounting audit trail. Retry keys prevent duplicate drafts and revision checks protect concurrent edits.
+- Draft totals are before VAT. Drafts are saved for review and leave the posted ledger unchanged. Posting, live invoice issuance, and UAE e-invoicing remain subsequent work.
+
+
+
+## 10 December 2026 — CAS-ACC-007 manual bank deposit matching
+
+- Configure AED bank accounts and record incoming deposits. Review eligible exact matches before confirming or removing a match.
+- Require the same bank ledger account and amount, prevent reusing a journal line, and keep the confirmation and removal in the audit trail. Review differences manually.
+- Keep reconciliation separate from journal posting. Card clearing does not qualify as a bank deposit.
+
+
 ## 10 December 2026 — CAS-ACC-005 payment recording and approval
 
 - Record full or partial payments against posted receivable or payable journal lines. Show the amount still owed and how much is reserved by pending payments.

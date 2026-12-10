@@ -16,3 +16,4 @@ export * from "./notifications";
 export * from "./accounting";
 export * from "./sessions";
 export * from "./accounting-payments";
+export * from "./accounting-documents";
