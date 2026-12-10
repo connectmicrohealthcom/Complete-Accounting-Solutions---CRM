@@ -1,5 +1,10 @@
 # Change Log
 
+## 10 December 2026 — CAS-ACC-010 accrual statements
+
+- Add a Statements tab with date ranges for profit and loss and an as-of date for the balance sheet. Display revenue, expenses, assets, liabilities, equity and unclosed profit.
+- Use the posted ledger, including reversals on their effective dates. Cash-basis statements require separate receipt and payment recognition rules.
+
 ## 10 December 2026 — CAS-ACC-009 bank withdrawals and reopening periods
 
 - Compare bank withdrawals to exact credits in the mapped bank account and require a person to confirm every match. Deposits continue to match debits.

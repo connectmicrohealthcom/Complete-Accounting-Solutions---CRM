@@ -4,6 +4,7 @@ import { Link } from "wouter";
 import { ArrowLeft, RefreshCw } from "lucide-react";
 import { AccountingDocumentDrafts } from "@/components/accounting/accounting-document-drafts";
 import { BankReconciliation } from "@/components/accounting/bank-reconciliation";
+import { FinancialStatements } from "@/components/accounting/financial-statements";
 import { AccountingPayments } from "@/components/accounting/accounting-payments";
 import { AccountingPeriods } from "@/components/accounting/accounting-periods";
 import { OpeningBalancePreview } from "@/components/accounting/opening-balance-preview";
@@ -29,7 +30,7 @@ export default function Accounting(){
  return <div className="space-y-6">
   <div className="flex flex-wrap items-center justify-between gap-3"><div><Link href="/finance/reports" className="inline-flex items-center gap-1 text-sm text-muted-foreground"><ArrowLeft className="h-4 w-4"/>Finance reports</Link><h1 className="mt-2 text-3xl font-semibold">Accounting</h1><p className="text-muted-foreground">Double-entry ledger, chart of accounts and financial statements.</p></div><button onClick={load} className="inline-flex items-center gap-2 rounded-md border px-3 py-2 text-sm"><RefreshCw className="h-4 w-4"/>Refresh</button></div>
   {error&&<div className="rounded-md border border-destructive/30 p-3 text-sm text-destructive">{error}</div>}
-  <div className="flex flex-wrap gap-2 border-b">{["overview","accounts","journals","documents","payments","banking","periods","opening balances"].map(x=><button key={x} onClick={()=>{setLedgerAccount(null);setTab(x);}} className={`px-4 py-2 text-sm capitalize ${tab===x?"border-b-2 border-primary font-medium":""}`}>{x}</button>)}</div>
+  <div className="flex flex-wrap gap-2 border-b">{["overview","accounts","journals","documents","payments","banking","statements","periods","opening balances"].map(x=><button key={x} onClick={()=>{setLedgerAccount(null);setTab(x);}} className={`px-4 py-2 text-sm capitalize ${tab===x?"border-b-2 border-primary font-medium":""}`}>{x}</button>)}</div>
   {tab==="overview"&&<div className="grid gap-4 md:grid-cols-3">
    <div className="rounded-xl border p-5"><p className="text-sm text-muted-foreground">Revenue</p><p className="mt-2 text-2xl font-semibold">AED {(pl?.totalRevenue??0).toFixed(2)}</p></div>
    <div className="rounded-xl border p-5"><p className="text-sm text-muted-foreground">Expenses</p><p className="mt-2 text-2xl font-semibold">AED {(pl?.totalExpenses??0).toFixed(2)}</p></div>
@@ -44,6 +45,7 @@ export default function Accounting(){
   {tab==="documents" && <AccountingDocumentDrafts request={get} accounts={accounts} isAdmin={user?.role === "admin"} onLedgerChange={load} />}
   {tab==="banking" && <BankReconciliation request={get} accounts={accounts} />}
   {tab==="payments" && <AccountingPayments request={get} onLedgerChange={load} />}
+  {tab==="statements" && <FinancialStatements request={get} />}
   {tab==="periods" && <AccountingPeriods request={get} isAdmin={user?.role === "admin"} />}
   {tab==="journals"&&<div className="space-y-3">
    <div className="flex flex-wrap items-center justify-end gap-3">
