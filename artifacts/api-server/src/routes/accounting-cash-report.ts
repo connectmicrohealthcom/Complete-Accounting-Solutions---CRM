@@ -108,7 +108,7 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
       FROM journal_events event
       JOIN journal_entries original ON original.id = event.original_id
       JOIN journal_lines line ON line.journal_entry_id = event.id
-      WHERE original.reference_type IN ('sale', 'expense', 'accounting_card_settlement')
+      WHERE original.reference_type IN ('sale', 'expense', 'accounting_card_settlement', 'accounting_staff_payout')
         AND EXISTS (
           SELECT 1 FROM journal_lines funds JOIN cash_accounts account ON account.id = funds.account_id
           WHERE funds.journal_entry_id = event.id
@@ -120,12 +120,23 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
       JOIN journal_lines line ON line.journal_entry_id = sale.id
       WHERE sale.reference_type = 'sale'
     ),
+    settled_commissions AS (
+      SELECT expense.account_id, event.entry_date, -event.direction * payable.amount AS amount
+      FROM cas_private.accounting_staff_payouts payout
+      JOIN journal_events event ON event.original_id = payout.journal_entry_id
+      JOIN cas_private.accounting_staff_payables payable ON payable.id = ANY(payout.payable_ids)
+      JOIN journal_lines expense ON expense.journal_entry_id = payable.journal_entry_id
+      JOIN accounts account ON account.id = expense.account_id AND account.type = 'expense'
+      WHERE payable.kind = 'commission' AND expense.debit > 0
+    ),
     recognized AS (
       SELECT account_id, amount FROM document_postings WHERE entry_date >= ${from}
       UNION ALL
       SELECT account_id, amount FROM direct_postings WHERE entry_date >= ${from}
       UNION ALL
       SELECT account_id, amount FROM settled_sales WHERE entry_date >= ${from}
+      UNION ALL
+      SELECT account_id, amount FROM settled_commissions WHERE entry_date >= ${from}
     ),
     report AS (
       SELECT account.code, account.name, account.type,
@@ -142,6 +153,8 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
         AND original.reference_type IS DISTINCT FROM 'accounting_document'
         AND original.reference_type IS DISTINCT FROM 'accounting_credit'
         AND original.reference_type IS DISTINCT FROM 'accounting_card_settlement'
+        AND original.reference_type IS DISTINCT FROM 'accounting_staff_payable'
+        AND original.reference_type IS DISTINCT FROM 'accounting_staff_payout'
         AND NOT (original.reference_type IS NOT DISTINCT FROM 'sale' AND EXISTS (
           SELECT 1 FROM settled_receipts card WHERE card.receipt_journal_id = original.id
           GROUP BY card.receipt_journal_id HAVING SUM(card.direction) > 0

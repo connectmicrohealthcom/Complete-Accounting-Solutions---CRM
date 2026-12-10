@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { Router, type IRouter } from "express";
 import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
-import { db, accountingCardSettlementLinesTable, accountingCreditsTable, accountingPaymentBatchesTable, accountingPaymentsTable, accountingRefundsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
+import { db, accountingCardSettlementLinesTable, accountingCreditsTable, accountingPaymentBatchesTable, accountingPaymentsTable, accountingRefundsTable, accountingStaffPayablesTable, accountingStaffPayoutsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable, staffTable, wagePaymentsTable } from "@workspace/db";
 import { audit, isCalendarDate, assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
 import { hasAccountingAccess, requireAccountingAccess } from "../services/accounting-access";
-import { parseTaxRate } from "../services/document-vat";
+import { formatMoney, parseTaxRate } from "../services/document-vat";
 import { previewOpeningBalances } from "../services/opening-balances";
 
 import { canApprovePayment, guardPaymentJournalReversal, lockPaymentSource, lockPaymentSources, openPaymentBalances, PaymentError, rejectLegacyControlAllocation } from "../services/accounting-payments";
@@ -202,6 +202,23 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       if (original.referenceType === "accounting_card_settlement" && !await hasAccountingAccess(tx, req, "settle_card_payouts")) {
         throw new PaymentError("You do not have card payout permission.", 403);
       }
+      let staffPayout: typeof accountingStaffPayoutsTable.$inferSelect | undefined;
+      if (original.referenceType === "accounting_staff_payable" || original.referenceType === "accounting_staff_payout") {
+        if (!await hasAccountingAccess(tx, req, "manage_staff_payables")) throw new PaymentError("You do not have staff payout permission.", 403);
+        if (original.referenceType === "accounting_staff_payable") {
+          const [payable] = await tx.select({ staffId: accountingStaffPayablesTable.staffId }).from(accountingStaffPayablesTable)
+            .where(eq(accountingStaffPayablesTable.journalEntryId, id));
+          if (!payable) throw new PaymentError("Only the original staff payable can be reversed.");
+          await tx.select({ id: staffTable.id }).from(staffTable).where(eq(staffTable.id, payable.staffId)).for("update");
+          const [current] = await tx.select().from(accountingStaffPayablesTable).where(eq(accountingStaffPayablesTable.journalEntryId, id));
+          if (current.payoutJournalId !== null) throw new PaymentError("Reverse the payout before reversing its payable.");
+        } else {
+          const [payout] = await tx.select().from(accountingStaffPayoutsTable).where(eq(accountingStaffPayoutsTable.journalEntryId, id));
+          if (!payout) throw new PaymentError("Only the original staff payout can be reversed.");
+          await tx.select({ id: staffTable.id }).from(staffTable).where(eq(staffTable.id, payout.staffId)).for("update");
+          staffPayout = payout;
+        }
+      }
       let linkedBatchId: number | undefined;
       let linkedPayment: typeof accountingPaymentsTable.$inferSelect | undefined;
       if (original.referenceType === "accounting_payment") {
@@ -267,7 +284,7 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       `);
       if (matched.rows.length) throw new PaymentError("Remove the bank match before reversing this journal.");
       const now = new Date();
-      const entryDate = ["accounting_credit", "accounting_refund", "accounting_card_settlement"].includes(original.referenceType ?? "")
+      const entryDate = ["accounting_credit", "accounting_refund", "accounting_card_settlement", "accounting_staff_payable", "accounting_staff_payout"].includes(original.referenceType ?? "")
         ? new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dubai" }).format(now)
         : now.toISOString().slice(0, 10);
       await assertOpenPeriod(tx, entryDate);
@@ -286,6 +303,18 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       if (linkedBatchId !== undefined) {
         await tx.update(accountingPaymentsTable).set({ status: "reversed" }).where(eq(accountingPaymentsTable.batchId, linkedBatchId));
         await audit(tx, "reverse", "accounting_payment_batch", linkedBatchId, { status: "approved" }, { status: "reversed" }, actor);
+      }
+      if (staffPayout) {
+        await tx.update(accountingStaffPayablesTable).set({ payoutJournalId: null }).where(eq(accountingStaffPayablesTable.payoutJournalId, id));
+        if (staffPayout.wagePaymentId !== null) {
+          const [wage] = await tx.select().from(wagePaymentsTable).where(eq(wagePaymentsTable.id, staffPayout.wagePaymentId));
+          await tx.insert(wagePaymentsTable).values({
+            staffId: wage.staffId, periodFrom: wage.periodFrom, periodTo: wage.periodTo, paymentDate: entryDate,
+            paymentMethod: wage.paymentMethod, amount: formatMoney(-parseLedgerAmount(wage.amount)!.minorUnits),
+            notes: `Reversal of accounting payout journal #${id}`,
+          });
+        }
+        await audit(tx, "reverse", "accounting_staff_payout", staffPayout.id, staffPayout, { reversalId: reversal.id }, actor);
       }
       await audit(tx,"reverse","journal_entry",id,original,reversal,(req as any).session?.staffId);
       return reversal;

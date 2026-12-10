@@ -2,7 +2,7 @@ import { Router, type IRouter } from "express";
 import { eq, and, gte, lte } from "drizzle-orm";
 import {
   db, staffTable, workingHoursTable, appointmentsTable, salesTable, saleItemsTable,
-  tipsTable, attendanceLogsTable, staffWageSettingsTable, wagePaymentsTable, commissionSlabsTable,
+  accountingStaffPayoutsTable, journalEntriesTable, tipsTable, attendanceLogsTable, staffWageSettingsTable, wagePaymentsTable, commissionSlabsTable,
 } from "@workspace/db";
 import bcrypt from "bcryptjs";
 import {
@@ -233,10 +233,25 @@ router.post("/staff/:id/wage-payments", async (req, res): Promise<void> => {
   const staffId = parseInt(req.params.id);
   const { amount, periodFrom, periodTo, paymentDate, paymentMethod, notes } = req.body;
   if (!amount || !periodFrom || !periodTo || !paymentDate) { res.status(400).json({ error: "Missing required fields" }); return; }
-  const [payment] = await db.insert(wagePaymentsTable).values({
-    staffId, amount: String(amount), periodFrom, periodTo, paymentDate,
-    paymentMethod: paymentMethod || "cash", notes: notes || null,
-  }).returning();
+  const payment = await db.transaction(async (tx) => {
+    await tx.select({ id: staffTable.id }).from(staffTable).where(eq(staffTable.id, staffId)).for("update");
+    const [settled] = await tx.select({ id: accountingStaffPayoutsTable.id }).from(accountingStaffPayoutsTable)
+      .innerJoin(journalEntriesTable, eq(journalEntriesTable.id, accountingStaffPayoutsTable.journalEntryId))
+      .innerJoin(wagePaymentsTable, eq(wagePaymentsTable.id, accountingStaffPayoutsTable.wagePaymentId))
+      .where(and(eq(accountingStaffPayoutsTable.staffId, staffId), eq(journalEntriesTable.status, "posted"),
+        sql`${accountingStaffPayoutsTable.salary} > 0`, lte(wagePaymentsTable.periodFrom, periodTo), gte(wagePaymentsTable.periodTo, periodFrom),
+      )).limit(1);
+    if (settled) return null;
+    const [row] = await tx.insert(wagePaymentsTable).values({
+      staffId, amount: String(amount), periodFrom, periodTo, paymentDate,
+      paymentMethod: paymentMethod || "cash", notes: notes || null,
+    }).returning();
+    return row;
+  });
+  if (!payment) {
+    res.status(409).json({ error: "Salary for this period was already included in an accounting payout." });
+    return;
+  }
   res.status(201).json({ ...payment, amount: Number(payment.amount) });
 });
 

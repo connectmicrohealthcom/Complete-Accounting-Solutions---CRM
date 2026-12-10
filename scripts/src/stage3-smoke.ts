@@ -396,6 +396,7 @@ async function main(){
  const cardReportPath = `/api/accounting/cash-profit-loss?from=${today}&to=${today}`;
  const cardReportBefore = await request<{ totalRevenue: number; totalExpenses: number }>(cardReportPath);
  const cardSaleJournals: number[] = [];
+ const cardSaleIds: number[] = [];
  for (let count = 0; count < 2; count++) {
    const sale = await request<{ id: number }>("/api/sales", {
      method: "POST", body: JSON.stringify({
@@ -405,6 +406,7 @@ async function main(){
    });
    const posting = await request<{ journalEntryId: number }>(`/api/accounting/post-sale/${sale.id}`, { method: "POST" });
    cardSaleJournals.push(posting.journalEntryId);
+   cardSaleIds.push(sale.id);
  }
  const cardPendingReport = await request<typeof cardReportBefore>(cardReportPath);
  assert.equal(cardPendingReport.totalRevenue, cardReportBefore.totalRevenue);
@@ -575,6 +577,43 @@ async function main(){
  assert.equal(unchanged.find((card) => card.id === gift.id)?.expiryDate, nextExpiry);
  const extendedMemberships = await request<Array<{ id: number; expiryDate: string }>>("/api/memberships/sales");
  assert.equal(extendedMemberships.find((item) => item.id === membership.id)?.expiryDate, nextExpiry);
+
+ await expectStatus(await post(reopenPath, { reason: "Run isolated staff payout tests" }), 200, "Reopen period for staff payout tests");
+ const staffRoute = "/api/accounting/staff-payables";
+ await expectStatus(await managerRequest(staffRoute), 403, "Restrict staff payable access");
+ const recordedTip = await request<{ id: number }>("/api/tips", {
+   method: "POST", body: JSON.stringify({ saleId: cardSaleIds[0], staffId: login.user.id, amount: 15 }),
+ });
+ const basePayable = {
+   staffId: login.user.id, periodFrom: auditDate, periodTo: auditDate, date: auditDate,
+   memo: "Approved test figures", confirmed: true,
+ };
+ const tipInput = { ...basePayable, kind: "tip", tipId: recordedTip.id, fundsAccountId: cash.id, requestKey: randomUUID() };
+ const commissionInput = { ...basePayable, kind: "commission", amount: "20.00", requestKey: randomUUID() };
+ const tipPayable = await request<{ id: number }>(staffRoute, { method: "POST", body: JSON.stringify(tipInput) });
+ await expectStatus(await post(staffRoute, { ...tipInput, requestKey: randomUUID() }), 409, "Prevent recording the same tip twice");
+ const commissionPayable = await request<{ id: number }>(staffRoute, { method: "POST", body: JSON.stringify(commissionInput) });
+ await expectStatus(await post(staffRoute, { ...commissionInput, requestKey: randomUUID() }), 409, "Prevent overlapping commission periods");
+ const staffRates = `/api/accounting/cash-profit-loss?from=${auditDate}&to=${auditDate}`;
+ const expenseBeforePayout = await request<{ totalExpenses: number }>(staffRates);
+ const payoutBase = { staffId: login.user.id, date: auditDate, fundsAccountId: cash.id, reference: "Test payment", confirmed: true };
+ const tipPayout = { ...payoutBase, payableIds: [tipPayable.id], salary: "0.00", requestKey: randomUUID() };
+ await expectStatus(await post(`${staffRoute}/payout`, tipPayout), 201, "Pay a tip separately from salary");
+ await expectStatus(await post(`${staffRoute}/payout`, { ...tipPayout, requestKey: randomUUID() }), 409, "Prevent paying the same tip again");
+ const salaryPayout = { ...payoutBase, payableIds: [commissionPayable.id], salary: "500.00", requestKey: randomUUID() };
+ const combined = await Promise.all([post(`${staffRoute}/payout`, salaryPayout), post(`${staffRoute}/payout`, salaryPayout)]);
+ assert.deepEqual(combined.map((row) => row.status).sort(), [200, 201]);
+ const postedSalary = await combined[0].json() as { id: number };
+ const staffState = await request<{ history: Array<{ id: number; journalEntryId: number; wagePaymentId: number | null }> }>(staffRoute);
+ const payoutRecord = staffState.history.find((row) => row.id === postedSalary.id)!;
+ assert.ok(payoutRecord.wagePaymentId);
+ const expenseAfter = await request<{ totalExpenses: number }>(staffRates);
+ assert.equal(Math.round((expenseAfter.totalExpenses - expenseBeforePayout.totalExpenses) * 100), 52000);
+ const legacySalary = { amount: "500.00", periodFrom: auditDate, periodTo: auditDate, paymentDate: auditDate };
+ await expectStatus(await post(`/api/staff/${login.user.id}/wage-payments`, legacySalary), 409, "Protect salary paid through the accounting workflow");
+ await expectStatus(await post(`/api/accounting/journals/${payoutRecord.journalEntryId}/reverse`), 201, "Reverse a combined staff payout");
+ const expenseAfterStaffReversal = await request<{ totalExpenses: number }>(staffRates);
+ assert.equal(expenseAfterStaffReversal.totalExpenses, expenseBeforePayout.totalExpenses);
 
  await request("/api/auth/logout",{method:"POST"});
  console.log("STAGE3_SMOKE_PASS");

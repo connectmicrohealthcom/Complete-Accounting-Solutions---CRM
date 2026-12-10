@@ -1,5 +1,12 @@
 # Change Log
 
+## 10 December 2026 — Staff payables and salary settlement
+
+- Record a confirmed cash or bank tip from an existing tip record, and book an approved commission for an employee and pay period.
+- Pay the liability separately or with salary. A payout settles the same liability once and records the payroll portion in the existing wage payment history.
+- Staff payout reversals reopen the linked payables and offset the payroll record. Permission checks, overlap controls and the audit trail cover the workflow.
+- Cash-basis reporting recognizes commission and salary expense when paid. Tips held for staff remain liabilities until paid.
+
 ## 10 December 2026 — Manual card payouts
 
 - An authorized user can confirm the receipts and fee listed on a processor statement. CAS matches the resulting journal to the bank deposit only if the net amount is exact.
