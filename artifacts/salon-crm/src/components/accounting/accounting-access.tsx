@@ -12,6 +12,7 @@ const settings = [
   ["settle_card_payouts", "Confirm card payouts"],
   ["manage_staff_payables", "Record and settle staff payables"],
   ["manage_prepaid_balances", "Post prepaid balances and changes"],
+  ["manage_internal_stock", "Record and view internal stock movements"],
 ] as const;
 type Capability = (typeof settings)[number][0];
 

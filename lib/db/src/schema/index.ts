@@ -23,3 +23,4 @@ export * from "./accounting-refunds";
 export * from "./accounting-card-settlement";
 export * from "./accounting-staff-payables";
 export * from "./accounting-prepaid";
+export * from "./inventory-movements";

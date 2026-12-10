@@ -1,6 +1,7 @@
 import { Router, type IRouter } from "express";
 import { eq, and, gte, lte, sql, desc } from "drizzle-orm";
 import { db, salesTable, saleItemsTable, staffTable, clientsTable, clientsTable as ct, servicesTable, productsTable, appointmentsTable } from "@workspace/db";
+import { recordStockMovement } from "../services/inventory-movements";
 import { CLOSED_PERIOD_MESSAGE, postSaleTx } from "../services/accounting";
 import {
   CreateSaleBody,
@@ -126,20 +127,23 @@ router.post("/sales", async (req, res): Promise<void> => {
         await tx.update(clientsTable).set({ loyaltyPoints: client.loyaltyPoints - total }).where(eq(clientsTable.id, client.id));
       }
 
-      for (const item of authoritativeItems.filter(i => i.type === "product")) {
-        const updated = await tx.update(productsTable)
-          .set({ stockQuantity: sql`${productsTable.stockQuantity} - ${item.quantity}` })
-          .where(and(eq(productsTable.id, item.referenceId!), gte(productsTable.stockQuantity, item.quantity)))
-          .returning({ id: productsTable.id });
-        if (!updated.length) throw new Error("INSUFFICIENT_STOCK");
-      }
-
       const [sale] = await tx.insert(salesTable).values({
         ...saleData,
         subtotal: String(subtotal),
         discount: String(discount),
         total: String(total),
       }).returning();
+
+      for (const item of authoritativeItems.filter(i => i.type === "product")) {
+        const updated = await tx.update(productsTable)
+          .set({ stockQuantity: sql`${productsTable.stockQuantity} - ${item.quantity}` })
+          .where(and(eq(productsTable.id, item.referenceId!), gte(productsTable.stockQuantity, item.quantity)))
+          .returning({ id: productsTable.id, name: productsTable.name, stockQuantity: productsTable.stockQuantity });
+        if (!updated.length) throw new Error("INSUFFICIENT_STOCK");
+        await recordStockMovement(tx, updated[0], updated[0].stockQuantity + item.quantity, {
+          reason: "sale", actorId: req.session.staffId, sourceId: sale.id,
+        });
+      }
 
       await tx.insert(saleItemsTable).values(authoritativeItems.map((item) => ({
         saleId: sale.id,

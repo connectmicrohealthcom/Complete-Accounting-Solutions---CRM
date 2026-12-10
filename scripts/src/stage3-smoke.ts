@@ -651,6 +651,30 @@ async function main(){
  const prepaidRestored = await request<typeof prepaidStatus>(prepaidRoute);
  assert.equal(prepaidRestored.balances.find((item) => item.id === receipt.id)?.remaining, "35.00");
 
+ const stockPath = `/api/products/${product.id}/internal-stock`;
+ await expectStatus(await managerRequest(stockPath), 403, "Restrict internal stock history");
+ const initialStock = await request<{ product: { stockQuantity: number } }>(stockPath);
+ const received = { date: auditDate, reason: "receive", quantity: 10, note: "Test supplier delivery", requestKey: randomUUID() };
+ const receipts = await Promise.all([post(stockPath, received), post(stockPath, received)]);
+ assert.deepEqual(receipts.map((item) => item.status).sort(), [200, 201]);
+ await expectStatus(await post(stockPath, { ...received, quantity: 11 }), 409, "Reject a changed stock retry");
+ await expectStatus(await post(stockPath, {
+   ...received, reason: "service_use", quantity: 2, note: "Used in a test service", requestKey: randomUUID(),
+ }), 201, "Record internal service consumption");
+ await expectStatus(await post(stockPath, {
+   ...received, reason: "damage", quantity: initialStock.product.stockQuantity + 10, requestKey: randomUUID(),
+ }), 409, "Reject a write-down greater than available stock");
+ const stockHistory = await request<{ product: { stockQuantity: number }; movements: Array<{ reason: string; before: number; after: number }> }>(stockPath);
+ assert.equal(stockHistory.product.stockQuantity, initialStock.product.stockQuantity + 8);
+ assert.equal(stockHistory.movements.filter((move) => move.reason === "receive").length, 1);
+ assert.equal(stockHistory.movements.find((move) => move.reason === "service_use")!.after, stockHistory.product.stockQuantity);
+ assert.ok(stockHistory.movements.some((move) => move.reason === "sale"));
+ await expectStatus(await post(stockPath, {
+   ...received, reason: "stocktake", quantity: 0, note: "Test zero count", requestKey: randomUUID(),
+ }), 201, "Record a zero physical count");
+ const zeroStock = await request<typeof stockHistory>(stockPath);
+ assert.equal(zeroStock.product.stockQuantity, 0);
+
  await request("/api/auth/logout",{method:"POST"});
  console.log("STAGE3_SMOKE_PASS");
 }

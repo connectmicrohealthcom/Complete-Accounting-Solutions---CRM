@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { useForm } from "react-hook-form";
-import { useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  useListProducts, getListProductsQueryKey,
+  useGetMe, useListProducts, getListProductsQueryKey,
   useCreateProduct, useUpdateProduct, useDeleteProduct
 } from "@workspace/api-client-react";
+import { InternalStock, inventoryRequest } from "@/components/internal-stock";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -61,6 +62,13 @@ export default function Inventory() {
   const [deleteDialog, setDeleteDialog] = useState<{ open: boolean; id?: number; name?: string }>({ open: false });
 
   const queryClient = useQueryClient();
+  const { data: user } = useGetMe();
+  const access = useQuery({
+    queryKey: ["accounting", "access"],
+    queryFn: () => inventoryRequest<{ capabilities: string[] }>("/api/accounting/access"),
+    enabled: user?.role === "admin" || user?.role === "manager",
+  });
+  const canManageStock = access.data?.capabilities.includes("manage_internal_stock");
 
   const { data: products, isLoading } = useListProducts(
     { search, lowStock: showLowStockOnly ? true : undefined },
@@ -225,6 +233,7 @@ export default function Inventory() {
                         </td>
                         <td className="p-2 align-middle text-right">
                           <div className="flex gap-1 justify-end">
+                            {canManageStock && <InternalStock product={product} />}
                             <Button
                               variant="ghost" size="icon" className="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity"
                               onClick={() => openEdit(product as Product)}

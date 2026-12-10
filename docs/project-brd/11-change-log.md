@@ -1,5 +1,11 @@
 # Change Log
 
+## 10 December 2026 — Internal stock movements
+
+- Record deliveries, service use, returns, damage, shortages and counts with dates and references. Review the quantity before and after each change.
+- Stock writes and their history commit together. Existing product edits and POS changes enter the same history. The new internal workflow prevents negative quantities.
+- This is a quantity record. Inventory valuation and its financial rules remain separate.
+
 ## 10 December 2026 — Prepaid liability ledger
 
 - Record confirmed cash or bank receipts for booking deposits, gift cards, wallet credits, packages and memberships against their liability accounts.
