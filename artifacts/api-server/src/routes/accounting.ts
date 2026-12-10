@@ -1,21 +1,18 @@
 import { Router, type IRouter } from "express";
 import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
-import { db, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
-import { assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
+import { db, accountingPaymentsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
+import { audit, isCalendarDate, assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
 import { previewOpeningBalances } from "../services/opening-balances";
+
+import { canApprovePayment, guardPaymentJournalReversal, lockPaymentSource, PaymentError, rejectLegacyControlAllocation } from "../services/accounting-payments";
 
 const router: IRouter = Router();
 
 function amount(value: unknown) { const n = Number(value); if (!Number.isFinite(n) || n < 0) throw new Error("INVALID_AMOUNT"); return n.toFixed(2); }
 function validateDate(value: unknown) { if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error("INVALID_DATE"); return value; }
 
-async function audit(tx: any, action: string, entityType: string, entityId: number | null, beforeData: unknown, afterData: unknown, actorId?: number) {
-  await tx.insert(accountingAuditLogTable).values({
-    action, entityType, entityId, beforeData: beforeData == null ? null : JSON.stringify(beforeData),
-    afterData: afterData == null ? null : JSON.stringify(afterData), actorId: actorId ?? null,
-  });
-}
+
 
 router.get("/accounting/accounts", async (_req,res) => {
   await db.transaction(tx => ensureDefaultAccounts(tx));
@@ -124,6 +121,23 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
     const result=await db.transaction(async tx=>{
       const [original]=await tx.select().from(journalEntriesTable).where(eq(journalEntriesTable.id,id)).for("update");
       if(!original || original.status!=="posted") throw new Error("JOURNAL_NOT_POSTED");
+      const actor = req.session.staffId!;
+      let linkedPayment: typeof accountingPaymentsTable.$inferSelect | undefined;
+      if (original.referenceType === "accounting_payment") {
+        const [payment] = await tx.select().from(accountingPaymentsTable)
+          .where(eq(accountingPaymentsTable.postingId, id));
+        if (!payment || payment.status !== "approved") throw new PaymentError("Only the original approved payment journal can be reversed.");
+        if (!await canApprovePayment(tx, actor, req.session.role)) throw new PaymentError("You do not have payment approval permission.", 403);
+        await lockPaymentSource(tx, payment.sourceLineId);
+        const matched = await tx.execute(sql`
+          SELECT bank.id FROM bank_transactions bank JOIN journal_lines line ON line.id = bank.matched_journal_line_id
+          WHERE line.journal_entry_id = ${id} AND bank.reconciliation_status = 'reconciled' LIMIT 1
+        `);
+        if (matched.rows.length) throw new PaymentError("Resolve the bank reconciliation before reversing this payment.");
+        linkedPayment = payment;
+      } else {
+        await guardPaymentJournalReversal(tx, id);
+      }
       const entryDate = new Date().toISOString().slice(0, 10);
       await assertOpenPeriod(tx, entryDate);
       const lines=await tx.select().from(journalLinesTable).where(eq(journalLinesTable.journalEntryId,id));
@@ -133,11 +147,16 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       }).returning();
       await tx.insert(journalLinesTable).values(lines.map(l=>({journalEntryId:reversal.id,accountId:l.accountId,counterpartyId:l.counterpartyId,description:`Reversal of #${id}`,debit:l.credit,credit:l.debit,taxCode:l.taxCode})));
       await tx.update(journalEntriesTable).set({status:"reversed"}).where(eq(journalEntriesTable.id,id));
+      if (linkedPayment) {
+        const [updated] = await tx.update(accountingPaymentsTable).set({ status: "reversed" })
+          .where(eq(accountingPaymentsTable.id, linkedPayment.id)).returning();
+        await audit(tx, "reverse", "accounting_payment", linkedPayment.id, linkedPayment, updated, actor);
+      }
       await audit(tx,"reverse","journal_entry",id,original,reversal,(req as any).session?.staffId);
       return reversal;
     });
     res.status(201).json(result);
-  }catch(e){res.status(409).json({error:e instanceof Error && e.message === "ACCOUNTING_PERIOD_CLOSED" ? CLOSED_PERIOD_MESSAGE : e instanceof Error ? e.message : "Unable to reverse journal"});}
+  }catch(e){res.status(e instanceof PaymentError ? e.status : 409).json({error:e instanceof Error && e.message === "ACCOUNTING_PERIOD_CLOSED" ? CLOSED_PERIOD_MESSAGE : e instanceof Error ? e.message : "Unable to reverse journal"});}
 });
 
 router.get("/accounting/trial-balance", async(req,res)=>{
@@ -199,11 +218,7 @@ router.post("/accounting/tax-codes", async(req,res)=>{
   res.status(201).json(row);
 });
 
-function isCalendarDate(value: unknown): value is string {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000")) return false;
-  const date = new Date(`${value}T00:00:00Z`);
-  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
-}
+
 
 router.post("/accounting/periods", async (req, res) => {
   const { name, startDate, endDate } = req.body;
@@ -295,8 +310,16 @@ router.post("/accounting/counterparties",async(req,res)=>{
 });
 router.post("/accounting/payment-allocations",async(req,res)=>{
   const {counterpartyId,journalLineId,allocatedAmount}=req.body;
-  const [row]=await db.insert(paymentAllocationsTable).values({counterpartyId:Number(counterpartyId),journalLineId:Number(journalLineId),allocatedAmount:amount(allocatedAmount)}).returning();
-  res.status(201).json(row);
+  try {
+    await rejectLegacyControlAllocation(db, Number(journalLineId));
+    const [row] = await db.insert(paymentAllocationsTable).values({
+      counterpartyId: Number(counterpartyId), journalLineId: Number(journalLineId), allocatedAmount: amount(allocatedAmount),
+    }).returning();
+    res.status(201).json(row);
+  } catch (error) {
+    if (!(error instanceof PaymentError)) throw error;
+    res.status(error.status).json({ error: error.message });
+  }
 });
 
 export default router;

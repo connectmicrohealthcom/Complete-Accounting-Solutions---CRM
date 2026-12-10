@@ -1,5 +1,13 @@
 # Change Log
 
+## 10 December 2026 — CAS-ACC-005 payment recording and approval
+
+- Record full or partial payments against posted receivable or payable journal lines. Show the amount still owed and how much is reserved by pending payments.
+- The existing administrator role can approve payments and delegate approval to named finance managers. Approval posts a balanced journal and logs the approver. Cancellation releases a pending reservation. A payment journal reversal restores the outstanding amount and retains the original audit record.
+- Record card receipts through card clearing. The payment workflow makes no gateway calls and leaves bank payout matching to the reconciliation workflow.
+- Only isolated test fixtures contain dummy balances. Live opening balances and invoice or supplier-bill issuance are independent of this workflow. Existing legacy allocations require review before transitioning their source lines to this workflow.
+
+
 ## 10 December 2026 — CAS-ACC-004 opening-balance preflight
 
 - Preview a standard CSV against the current chart of accounts. Flag unknown or inactive accounts, duplicate rows, invalid amounts and mismatched totals. The API balances accepted rows in integer minor units.

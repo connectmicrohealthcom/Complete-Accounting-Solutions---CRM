@@ -1,10 +1,10 @@
 import { and, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
 import {
-  accountsTable, accountingPeriodsTable, db, journalEntriesTable, journalLinesTable, salesTable,
+  accountsTable, accountingAuditLogTable, accountingPeriodsTable, db, journalEntriesTable, journalLinesTable, salesTable,
   expensesTable, taxCodesTable,
 } from "@workspace/db";
 
-type AccountingTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+export type AccountingTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 export const CLOSED_PERIOD_MESSAGE = "Accounting period is closed";
 
@@ -117,4 +117,17 @@ export async function postExpenseTx(tx: AccountingTransaction, expenseId: number
     { journalEntryId: entry.id, accountId: credit, description: `Expense #${expense.id} payment`, debit: "0", credit: String(expense.amount) },
   ]);
   return entry.id;
+}
+
+export async function audit(tx: AccountingTransaction, action: string, entityType: string, entityId: number | null, beforeData: unknown, afterData: unknown, actorId?: number) {
+  await tx.insert(accountingAuditLogTable).values({
+    action, entityType, entityId, beforeData: beforeData == null ? null : JSON.stringify(beforeData),
+    afterData: afterData == null ? null : JSON.stringify(afterData), actorId: actorId ?? null,
+  });
+}
+
+export function isCalendarDate(value: unknown): value is string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000")) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
