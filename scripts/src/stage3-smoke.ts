@@ -358,6 +358,18 @@ async function main(){
  await expectStatus(await post("/api/accounting/journals", journalInput), 201, "Post to reopened period");
  await expectStatus(await post(closePath), 200, "Close previously reopened period");
 
+ const auditDate = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dubai" }).format(new Date());
+ const auditPath = `/api/accounting/audit?from=${auditDate}&to=${auditDate}`;
+ await expectStatus(await fetch(base + auditPath, { headers: { cookie: managerCookie } }), 403, "Limit accounting audit access to administrators");
+ const auditHistory = await request<{ events: Array<{ id: number; action: string; entityId: number; reason: string; actorId: number; afterData?: string }> }>(auditPath);
+ const reopenLog = auditHistory.events.find((entry) => entry.action === "reopen" && entry.entityId === period.id);
+ assert.equal(reopenLog?.reason, "Approve test adjustment");
+ assert.equal(reopenLog?.actorId, login.user.id);
+ assert.equal(reopenLog?.afterData, undefined);
+ const olderAudit = await request<typeof auditHistory>(`${auditPath}&before=${reopenLog.id}`);
+ assert.ok(olderAudit.events.every((entry) => entry.id < reopenLog.id));
+ await expectStatus(await fetch(base + "/api/accounting/audit?from=2026-02-30&to=2026-03-01", { headers: { cookie } }), 400, "Reject invalid audit date");
+
  await request("/api/auth/logout",{method:"POST"});
  console.log("STAGE3_SMOKE_PASS");
 }

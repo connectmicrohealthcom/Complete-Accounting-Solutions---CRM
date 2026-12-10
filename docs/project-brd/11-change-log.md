@@ -1,5 +1,10 @@
 # Change Log
 
+## 10 December 2026 — Accounting audit history
+
+- Administrators can review recorded accounting changes by Dubai date, including who performed each action and the recorded reason for reopening a period.
+- Export the loaded event list as CSV. The audit view displays event metadata and leaves internal before and after payloads in the database.
+
 ## 10 December 2026 — CAS-ACC-010 accrual statements
 
 - Add a Statements tab with date ranges for profit and loss and an as-of date for the balance sheet. Display revenue, expenses, assets, liabilities, equity and unclosed profit.
