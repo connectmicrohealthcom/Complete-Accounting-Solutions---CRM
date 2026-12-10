@@ -1,3 +1,5 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
 import pg from "pg";
 import { smokeAccountingPayments } from "./stage3-payments-smoke";
@@ -61,6 +63,45 @@ async function main(){
  }
 
  const today=new Date().toISOString().slice(0,10);
+ const draftsPath = "/api/accounting/document-drafts";
+ const invoiceInput = {
+   requestKey: randomUUID(),
+   kind: "customer_invoice",
+   heading: "Customer invoice review",
+   partyName: "Dummy customer",
+   documentDate: today,
+   dueDate: today,
+   lines: [{ description: "Service", amount: "12.10" }, { description: "Second service", amount: "0.99" }],
+ };
+ const ledgerBeforeDrafts = (await request<unknown[]>("/api/accounting/journals")).length;
+ const created = await post(draftsPath, invoiceInput);
+ await expectStatus(created, 201, "Create customer invoice draft");
+ const invoice = await created.json() as { id: number; version: number; subtotal: string };
+ assert.equal(invoice.subtotal, "13.09");
+ const replayed = await post(draftsPath, invoiceInput);
+ await expectStatus(replayed, 200, "Replay creates no duplicate draft");
+ assert.equal((await replayed.json() as { id: number }).id, invoice.id);
+ await expectStatus(await post(draftsPath, {
+   ...invoiceInput, requestKey: randomUUID(), kind: "supplier_bill",
+   lines: [{ description: "Supply", amount: "5.001" }],
+ }), 400, "Reject sub-cent draft amount");
+ const bill = await post(draftsPath, {
+   ...invoiceInput, requestKey: randomUUID(), kind: "supplier_bill", heading: "Supplier bill review", partyName: "Dummy supplier",
+ });
+ await expectStatus(bill, 201, "Create supplier bill draft");
+ const editDraft = () => fetch(`${base}${draftsPath}/${invoice.id}`, {
+   method: "PUT",
+   headers: { "Content-Type": "application/json", cookie },
+   body: JSON.stringify({ ...invoiceInput, version: invoice.version, heading: "Updated draft heading" }),
+ });
+ await expectStatus(await editDraft(), 200, "Edit a draft");
+ await expectStatus(await editDraft(), 409, "Reject stale draft revision");
+ const saved = await request<Array<{ id: number; kind: string; heading: string; version: number }>>(draftsPath);
+ assert.equal(saved.find((item) => item.id === invoice.id)?.heading, "Updated draft heading");
+ assert.equal(saved.find((item) => item.id === invoice.id)?.version, 2);
+ assert.ok(saved.some((item) => item.kind === "supplier_bill"));
+ assert.equal((await request<unknown[]>("/api/accounting/journals")).length, ledgerBeforeDrafts);
+
  const precision = await fetch(`${base}/api/accounting/journals`, {
    method: "POST",
    headers: { "Content-Type": "application/json", cookie },

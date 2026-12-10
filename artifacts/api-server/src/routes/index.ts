@@ -16,6 +16,7 @@ import dashboardRouter from "./dashboard";
 import tipsRouter from "./tips";
 import financeRouter from "./finance";
 import expensesRouter from "./expenses";
+import accountingDocumentsRouter from "./accounting-documents";
 import accountingPaymentsRouter from "./accounting-payments";
 import accountingRouter from "./accounting";
 import { requireAuth, requireRole } from "../middleware/auth";
@@ -43,6 +44,7 @@ router.use(requireRole("admin", "manager"));
 router.use(financeRouter);
 router.use(expensesRouter);
 router.use(accountingPaymentsRouter);
+router.use(accountingDocumentsRouter);
 router.use(accountingRouter);
 
 export default router;
