@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import bcrypt from "bcryptjs";
 import pg from "pg";
 import { smokeAccountingPayments } from "./stage3-payments-smoke";
@@ -158,6 +159,42 @@ async function main(){
  const managerCookie = managerLogin.headers.get("set-cookie")?.split(";")[0];
  if (!managerCookie) throw new Error("Payment manager session missing");
  const pendingAtClose = await smokeAccountingPayments(base, cookie, managerCookie, managerRow.rows[0].id, today, accounts);
+
+ const banking = "/api/accounting/bank-transactions";
+ const bankLedger = accounts.find((account) => account.code === "1020");
+ const bankResult = await post("/api/accounting/bank-accounts", { name: "Dummy bank", accountId: bankLedger.id });
+ await expectStatus(bankResult, 201, "Configure dummy bank");
+ const bankAccountId = (await bankResult.json() as { id: number }).id;
+ const bankJournal = await post("/api/accounting/journals", {
+   description: "Dummy paid into bank",
+   entryDate: today,
+   lines: [{ accountId: bankLedger.id, debit: "74.31" }, { accountId: revenue.id, credit: "74.31" }],
+ });
+ await expectStatus(bankJournal, 201, "Post dummy bank ledger entry");
+ const bankJournalId = (await bankJournal.json() as { id: number }).id;
+ async function deposit(amount: string) {
+   const response = await post(banking, { bankAccountId, transactionDate: today, description: "Dummy deposit", amount });
+   await expectStatus(response, 201, "Record dummy bank deposit");
+   return (await response.json() as { id: number }).id;
+ }
+ const exact = await deposit("74.31");
+ const bankDifference = await deposit("74.30");
+ const matches = await request<Array<{ id: number; journalId: number }>>(`${banking}/${exact}/matches`);
+ assert.equal(matches.length, 1);
+ assert.equal(matches[0].journalId, bankJournalId);
+ const journalLineId = matches[0].id;
+ assert.equal((await request<unknown[]>(`${banking}/${bankDifference}/matches`)).length, 0);
+ await expectStatus(await post(`${banking}/${bankDifference}/reconcile`, { journalLineId }), 409, "Reject mismatched amount");
+ const journalCountBeforeMatching = (await request<unknown[]>("/api/accounting/journals")).length;
+ await expectStatus(await post(`${banking}/${exact}/reconcile`, { journalLineId }), 200, "Manual confirmation");
+ await expectStatus(await post(`${banking}/${exact}/reconcile`, { journalLineId }), 200, "Repeat confirmation");
+ const duplicate = await deposit("74.31");
+ await expectStatus(await post(`${banking}/${duplicate}/reconcile`, { journalLineId }), 409, "Reject reuse of a matched journal line");
+ await expectStatus(await post(`/api/accounting/journals/${bankJournalId}/reverse`), 409, "Require unmatching before reversal");
+ assert.equal((await request<unknown[]>("/api/accounting/journals")).length, journalCountBeforeMatching);
+ await expectStatus(await post(`${banking}/${exact}/unmatch`), 200, "Remove a confirmed bank match");
+ await expectStatus(await post(`/api/accounting/journals/${bankJournalId}/reverse`), 201, "Reverse after unmatching");
+ assert.equal((await request<unknown[]>(`${banking}/${duplicate}/matches`)).length, 0);
 
  const periodInput = { name: `Stage 3 close ${Date.now()}`, startDate: today, endDate: today };
  await expectStatus(await post("/api/accounting/periods", { ...periodInput, startDate: "2000-02-30" }), 400, "Invalid period date");

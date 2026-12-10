@@ -1,5 +1,12 @@
 # Change Log
 
+## 10 December 2026 — CAS-ACC-007 manual bank deposit matching
+
+- Configure AED bank accounts and record incoming deposits. Review eligible exact matches before confirming or removing a match.
+- Require the same bank ledger account and amount, prevent reusing a journal line, and keep the confirmation and removal in the audit trail. Review differences manually.
+- Keep reconciliation separate from journal posting. Card clearing does not qualify as a bank deposit.
+
+
 ## 10 December 2026 — CAS-ACC-005 payment recording and approval
 
 - Record full or partial payments against posted receivable or payable journal lines. Show the amount still owed and how much is reserved by pending payments.
