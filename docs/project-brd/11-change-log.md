@@ -1,5 +1,12 @@
 # Change Log
 
+## 10 December 2026 — Refund recording and reversal
+
+- A payment approver can record a confirmed full or partial refund against an approved payment using cash or a mapped AED bank account.
+- The original open balance is restored by the refund. Separate, linked account credits reduce the amount owed and account for VAT as appropriate.
+- Over-refunds, duplicate requests, closed periods, and payment reversals with active refunds are guarded. Matched refunds use the existing bank reconciliation controls.
+- Cash-basis reporting includes refunds where the original document payment and refund are both within its cash and bank coverage.
+
 ## 10 December 2026 — Delegated accounting permissions
 
 - Assign individual finance managers permission to post or reverse documents, post credits, configure VAT, post opening balances, reopen periods, or view audit history. The application checks grants at the API and records changes in Audit Trail.

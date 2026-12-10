@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
 import { Router, type IRouter } from "express";
 import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
-import { db, accountingCreditsTable, accountingPaymentsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
+import { db, accountingCreditsTable, accountingPaymentsTable, accountingRefundsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
 import { audit, isCalendarDate, assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
 import { hasAccountingAccess, requireAccountingAccess } from "../services/accounting-access";
 import { parseTaxRate } from "../services/document-vat";
 import { previewOpeningBalances } from "../services/opening-balances";
 
-import { canApprovePayment, guardPaymentJournalReversal, lockPaymentSource, PaymentError, rejectLegacyControlAllocation } from "../services/accounting-payments";
+import { canApprovePayment, guardPaymentJournalReversal, lockPaymentSource, openPaymentBalances, PaymentError, rejectLegacyControlAllocation } from "../services/accounting-payments";
 
 const router: IRouter = Router();
 
@@ -200,7 +200,23 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
         if (!payment || payment.status !== "approved") throw new PaymentError("Only the original approved payment journal can be reversed.");
         if (!await canApprovePayment(tx, actor, req.session.role)) throw new PaymentError("You do not have payment approval permission.", 403);
         await lockPaymentSource(tx, payment.sourceLineId);
+        const [refund] = await tx.select({ id: accountingRefundsTable.id }).from(accountingRefundsTable)
+          .innerJoin(journalEntriesTable, eq(journalEntriesTable.id, accountingRefundsTable.journalEntryId))
+          .where(and(eq(accountingRefundsTable.paymentId, payment.id), eq(journalEntriesTable.status, "posted"))).limit(1);
+        if (refund) throw new PaymentError("Reverse the recorded refunds before reversing this payment.");
         linkedPayment = payment;
+      } else if (original.referenceType === "accounting_refund") {
+        if (!await canApprovePayment(tx, actor, req.session.role)) throw new PaymentError("You do not have refund reversal permission.", 403);
+        const [record] = await tx.select({ refund: accountingRefundsTable, sourceLineId: accountingPaymentsTable.sourceLineId })
+          .from(accountingRefundsTable).innerJoin(accountingPaymentsTable, eq(accountingPaymentsTable.id, accountingRefundsTable.paymentId))
+          .where(eq(accountingRefundsTable.journalEntryId, id));
+        if (!record) throw new PaymentError("Only the original refund journal can be reversed.");
+        await lockPaymentSource(tx, record.sourceLineId);
+        const [balance] = await openPaymentBalances(tx, record.sourceLineId);
+        const available = parseLedgerAmount(balance?.available);
+        if (!balance || !available || available.minorUnits < parseLedgerAmount(record.refund.amount)!.minorUnits) {
+          throw new PaymentError("Resolve the newer payments or credits on this balance before reversing the refund.");
+        }
       } else if (original.referenceType === "accounting_credit") {
         if (!await hasAccountingAccess(tx, req, "reverse_documents")) throw new PaymentError("You do not have credit reversal permission.", 403);
         const [credit] = await tx.select().from(accountingCreditsTable).where(eq(accountingCreditsTable.journalEntryId, id));
@@ -226,7 +242,7 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       `);
       if (matched.rows.length) throw new PaymentError("Remove the bank match before reversing this journal.");
       const now = new Date();
-      const entryDate = original.referenceType === "accounting_credit"
+      const entryDate = (original.referenceType === "accounting_credit" || original.referenceType === "accounting_refund")
         ? new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dubai" }).format(now)
         : now.toISOString().slice(0, 10);
       await assertOpenPeriod(tx, entryDate);

@@ -12,6 +12,7 @@ type Summary = {
   totalExpenses: string;
   excludedPostings: number;
   clearingReceipts: number;
+  excludedRefunds: number;
 };
 
 router.get("/accounting/cash-profit-loss", async (req, res) => {
@@ -54,6 +55,15 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
       JOIN cash_accounts funds ON funds.id = payment.funds_account_id
       JOIN document_accounts document ON document.source_line_id = payment.source_line_id
       JOIN journal_events event ON event.original_id = payment.posting_id
+      UNION ALL
+      SELECT document.id, event.id, event.entry_date,
+        -event.direction * refund.amount, 0::numeric, 0::numeric
+      FROM cas_private.accounting_refunds refund
+      JOIN cash_accounts refund_funds ON refund_funds.id = refund.funds_account_id
+      JOIN cas_private.accounting_payments payment ON payment.id = refund.payment_id
+      JOIN cash_accounts original_funds ON original_funds.id = payment.funds_account_id
+      JOIN document_accounts document ON document.source_line_id = payment.source_line_id
+      JOIN journal_events event ON event.original_id = refund.journal_entry_id
       UNION ALL
       SELECT credit.document_id, event.id, event.entry_date,
         0::numeric, event.direction * credit.amount, event.direction * (credit.amount - credit.vat)
@@ -131,7 +141,19 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
         JOIN accounts funds ON funds.id = payment.funds_account_id
         JOIN journal_events event ON event.id = payment.posting_id
         WHERE funds.code = '1010' AND event.entry_date >= ${from}
-      ) AS "clearingReceipts"
+      ) AS "clearingReceipts",
+      (
+        SELECT COUNT(*)::int
+        FROM cas_private.accounting_refunds refund
+        JOIN cas_private.accounting_payments payment ON payment.id = refund.payment_id
+        JOIN journal_events event ON event.id = refund.journal_entry_id
+        WHERE event.entry_date >= ${from}
+          AND NOT EXISTS (
+            SELECT 1 FROM document_accounts document JOIN cash_accounts funds ON funds.id = payment.funds_account_id
+            JOIN cash_accounts refund_funds ON refund_funds.id = refund.funds_account_id
+            WHERE document.source_line_id = payment.source_line_id
+          )
+      ) AS "excludedRefunds"
     FROM report
   `);
 

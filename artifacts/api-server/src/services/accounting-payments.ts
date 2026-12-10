@@ -39,7 +39,7 @@ export async function openPaymentBalances(reader: Reader, lineId?: number) {
       SELECT line.id, entry.id AS "journalId", entry.entry_date::text AS date,
         COALESCE(line.description, entry.description) AS description, account.code AS "accountCode",
         CASE WHEN account.code = '1100' THEN line.debit - line.credit ELSE line.credit - line.debit END AS original,
-        COALESCE(credit.amount, 0.00) AS credited, COALESCE(payment.approved, 0.00) AS approved, COALESCE(payment.pending, 0.00) AS pending
+        COALESCE(credit.amount, 0.00) AS credited, COALESCE(payment.approved, 0.00) - COALESCE(refunded.amount, 0.00) AS approved, COALESCE(payment.pending, 0.00) AS pending
       FROM journal_lines line
       JOIN journal_entries entry ON entry.id = line.journal_entry_id
       JOIN accounts account ON account.id = line.account_id
@@ -48,6 +48,13 @@ export async function openPaymentBalances(reader: Reader, lineId?: number) {
                SUM(amount) FILTER (WHERE status = 'pending') AS pending
         FROM cas_private.accounting_payments WHERE source_line_id = line.id
       ) payment ON true
+      LEFT JOIN LATERAL (
+        SELECT SUM(refund.amount) AS amount
+        FROM cas_private.accounting_refunds refund
+        JOIN cas_private.accounting_payments paid ON paid.id = refund.payment_id
+        JOIN journal_entries posting ON posting.id = refund.journal_entry_id
+        WHERE paid.source_line_id = line.id AND paid.status = 'approved' AND posting.status = 'posted'
+      ) refunded ON true
       LEFT JOIN LATERAL (
         SELECT SUM(credit.amount) AS amount
         FROM cas_private.accounting_credits credit

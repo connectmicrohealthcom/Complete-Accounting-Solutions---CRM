@@ -23,6 +23,7 @@ import accountingPrepaidRouter from "./accounting-prepaid";
 import accountingDocumentsRouter from "./accounting-documents";
 import accountingCreditsRouter from "./accounting-credits";
 import accountingPaymentsRouter from "./accounting-payments";
+import accountingRefundsRouter from "./accounting-refunds";
 import accountingRouter from "./accounting";
 import { requireAuth, requireRole } from "../middleware/auth";
 
@@ -49,6 +50,7 @@ router.use(requireRole("admin", "manager"));
 router.use(financeRouter);
 router.use(expensesRouter);
 router.use(accountingPaymentsRouter);
+router.use(accountingRefundsRouter);
 router.use(accountingDocumentsRouter);
 router.use(accountingCreditsRouter);
 router.use(accountingAuditRouter);

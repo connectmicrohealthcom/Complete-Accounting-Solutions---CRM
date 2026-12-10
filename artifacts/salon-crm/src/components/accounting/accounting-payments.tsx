@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
+import { PaymentRefunds } from "./payment-refunds";
 import {
   AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
@@ -160,6 +161,7 @@ export function AccountingPayments({ request, onLedgerChange }: { request: Reque
                 setDecision({ id: payment.postingId!, amount: payment.amount, action: "reverse" });
               }}>Reverse payment</Button>
             )}
+            {payment.postingId != null && <PaymentRefunds payment={payment} accounts={workspace.accounts} canApprove={workspace.canApprove} request={request} onLedgerChange={onLedgerChange} />}
           </div>,
         )}
       </div>

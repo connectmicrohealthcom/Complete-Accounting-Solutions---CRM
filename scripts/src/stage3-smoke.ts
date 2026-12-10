@@ -179,6 +179,22 @@ async function main(){
  assert.equal(afterCredit.balances.find((balance) => balance.id === source.id)?.remaining, "35.00");
  const cashAfterCredit = await request<{ totalRevenue: number }>(cashReport);
  assert.equal(cashAfterCredit.totalRevenue, afterApproval.totalRevenue);
+ const refundRoute = `${paymentRoute}/${payId}/refunds`;
+ const refundBody = {
+   date: today, amount: "10.00", fundsAccountId: cash.id, reason: "Test partial refund", requestKey: randomUUID(),
+ };
+ await expectStatus(await post(refundRoute, { ...refundBody, amount: "30.01" }), 409, "Refunds cannot exceed the original payment");
+ const refundAttempts = await Promise.all([post(refundRoute, refundBody), post(refundRoute, refundBody)]);
+ assert.deepEqual(refundAttempts.map((response) => response.status).sort(), [200, 201]);
+ const refundRecord = await refundAttempts[0].json() as { journalEntryId: number };
+ const dueAfterRefund = await request<typeof balancesBeforeCredit>(paymentRoute);
+ assert.equal(dueAfterRefund.balances.find((balance) => balance.id === source.id)?.remaining, "45.00");
+ const cashAfterRefund = await request<{ totalRevenue: number }>(cashReport);
+ assert.equal(Math.round((cashAfterRefund.totalRevenue - beforeCash.totalRevenue) * 100), 1905);
+ await expectStatus(await post(`/api/accounting/journals/${paymentPosting}/reverse`), 409, "Protect payments with recorded refunds");
+ await expectStatus(await post(`/api/accounting/journals/${refundRecord.journalEntryId}/reverse`), 201, "Reverse a refund");
+ const cashAfterRefundReversal = await request<{ totalRevenue: number }>(cashReport);
+ assert.equal(cashAfterRefundReversal.totalRevenue, afterApproval.totalRevenue);
  await expectStatus(await post(`/api/accounting/journals/${postedInvoiceId}/reverse`), 409, "Require linked receipts and credits to be resolved");
  await expectStatus(await post(`/api/accounting/journals/${paymentPosting}/reverse`), 201, "Reverse the cash receipt");
  const afterReceiptReversal = await request<{ totalRevenue: number }>(cashReport);
