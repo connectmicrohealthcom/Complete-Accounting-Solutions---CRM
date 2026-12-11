@@ -105,8 +105,27 @@ async function main(){
  const taxCodes = await request<Array<{ id: number; code: string }>>("/api/accounting/tax-codes");
  const vatCode = taxCodes.find((code) => code.code === "VAT5")!;
  const expenseAccount = accounts.find((account) => account.code === "6000")!;
+ const profilesPath = "/api/accounting/vat-parties";
+ type VatProfile = { id: number; name: string; preset: { taxCodeId: number | null; taxMode: "exclusive" | "inclusive"; roundVat: boolean } };
+ const customerInput = {
+   requestKey: randomUUID(), name: "Stage 3 VAT customer", type: "customer", taxCodeId: vatCode.id,
+   taxMode: "exclusive", roundVat: false,
+ };
+ const savedParties = await Promise.all([post(profilesPath, customerInput), post(profilesPath, customerInput)]);
+ assert.deepEqual(savedParties.map((response) => response.status).sort(), [200, 201]);
+ const vatCustomer = await savedParties[0].json() as VatProfile;
+ const vendor = await request<VatProfile>(profilesPath, {
+   method: "POST", body: JSON.stringify({ ...customerInput, requestKey: randomUUID(), name: "Stage 3 VAT supplier",
+     type: "vendor", taxMode: "inclusive", roundVat: true }),
+ });
+ const contacts = await request<VatProfile[]>(profilesPath);
+ assert.equal(contacts.find((item) => item.id === vatCustomer.id)?.preset.taxCodeId, vatCode.id);
+ assert.equal(contacts.find((item) => item.id === vendor.id)?.preset.taxMode, "inclusive");
+ await expectStatus(await post(draftsPath, { ...invoiceInput, counterpartyId: vendor.id, partyName: vendor.name, requestKey: randomUUID() }),
+   400, "Reject linking a supplier to a customer invoice");
+
  const taxable = await post(draftsPath, {
-   ...invoiceInput, requestKey: randomUUID(), taxCodeId: vatCode.id,
+   ...invoiceInput, requestKey: randomUUID(), ...vatCustomer.preset, counterpartyId: vatCustomer.id, partyName: vatCustomer.name,
    lines: [{ description: "Service", amount: "100.00" }],
  });
  await expectStatus(taxable, 201, "Create VAT-exclusive invoice");
@@ -116,14 +135,15 @@ async function main(){
  const invoicePosting = `${draftsPath}/${taxableInvoice.id}/post`;
  const postingPayload = { version: taxableInvoice.version, ledgerAccountId: revenue.id };
  const concurrentPosts = await Promise.all([post(invoicePosting, postingPayload), post(invoicePosting, postingPayload)]);
- const postedInvoices = [];
+ const postedInvoices: TaxDocument[] = [];
  for (const response of concurrentPosts) {
    await expectStatus(response, 200, "Post invoice once across concurrent requests");
    postedInvoices.push(await response.json() as TaxDocument);
  }
  assert.equal(postedInvoices[0].journalEntryId, postedInvoices[1].journalEntryId);
  const inclusive = await post(draftsPath, {
-   ...invoiceInput, requestKey: randomUUID(), kind: "supplier_bill", taxCodeId: vatCode.id, taxMode: "inclusive",
+   ...invoiceInput, requestKey: randomUUID(), ...vendor.preset, kind: "supplier_bill",
+   counterpartyId: vendor.id, partyName: vendor.name, roundVat: false,
    lines: [{ description: "Supplies", amount: "10.00" }],
  });
  await expectStatus(inclusive, 201, "Create VAT-inclusive bill");
@@ -138,7 +158,7 @@ async function main(){
  const billPosted = await post(billPosting, { version: rounded.version, ledgerAccountId: expenseAccount.id });
  await expectStatus(billPosted, 200, "Post VAT-inclusive supplier bill");
  const billJournal = (await billPosted.json() as TaxDocument).journalEntryId;
- const documentJournals = await request<Array<{ entry: { id: number }; lines: Array<{ id: number; accountId: number; debit: string; credit: string }> }>>("/api/accounting/journals");
+ const documentJournals = await request<Array<{ entry: { id: number }; lines: Array<{ id: number; accountId: number; counterpartyId: number | null; debit: string; credit: string }> }>>("/api/accounting/journals");
  for (const [journalId, code, debit, credit] of [
    [postedInvoices[0].journalEntryId, "2100", "0.00", "5.00"],
    [billJournal, "2110", "0.48", "0.00"],
@@ -148,6 +168,15 @@ async function main(){
    assert.equal(vatLine.debit, debit);
    assert.equal(vatLine.credit, credit);
  }
+ const invoiceControl = documentJournals.find(({ entry }) => entry.id === postedInvoices[0].journalEntryId)!
+   .lines.find((line) => line.accountId === accounts.find((account) => account.code === "1100")!.id);
+ assert.equal(invoiceControl?.counterpartyId, vatCustomer.id);
+ await request(profilesPath + "/" + vatCustomer.id, {
+   method: "PUT", body: JSON.stringify({ taxCodeId: null, taxMode: "inclusive", roundVat: false }),
+ });
+ const refreshedDrafts = await request<Array<TaxDocument & { taxCodeId: number | null }>>(draftsPath);
+ assert.equal(refreshedDrafts.find((item) => item.id === taxableInvoice.id)?.taxCodeId, vatCode.id);
+
  const paymentRoute = "/api/accounting/payments";
  const postedInvoiceId = postedInvoices[0].journalEntryId;
  const cashReport = `/api/accounting/cash-profit-loss?from=${today}&to=${today}`;
@@ -429,6 +458,27 @@ async function main(){
    .find((line) => line.accountId === clearingAccount.id));
  const receiptIds = cardLines.map((line) => line!.id);
  assert.ok(receiptIds.every((id) => candidates.receipts.some((row) => row.id === id)));
+ const statement = `receipt_id,amount\n${receiptIds.map((id) => `${id},20.00`).join("\n")}`;
+ const previewPath = `${payoutPath}/preview`;
+ const preview = await request<{ exact: boolean; receipts: Array<{ id: number }>; gross: string; deposit: string; issues: unknown[] }>(previewPath, {
+   method: "POST", body: JSON.stringify({ statement, feeAmount: "2.00" }),
+ });
+ assert.equal(preview.exact, true);
+ assert.equal(preview.gross, "40.00");
+ assert.equal(preview.deposit, "38.00");
+ assert.deepEqual(preview.receipts.map((row) => row.id), receiptIds);
+ const duplicatePreview = await request<typeof preview>(previewPath, {
+   method: "POST", body: JSON.stringify({ statement: `${statement}\n${receiptIds[0]},20.00`, feeAmount: "2.00" }),
+ });
+ assert.equal(duplicatePreview.exact, false);
+ assert.equal(duplicatePreview.issues.length, 1);
+ const mismatchPreview = await request<typeof preview>(previewPath, {
+   method: "POST", body: JSON.stringify({ statement: statement.replace("20.00", "19.99"), feeAmount: "2.00" }),
+ });
+ assert.equal(mismatchPreview.exact, false);
+ assert.equal(mismatchPreview.issues.length, 1);
+ const afterReadOnlyPreview = await request<{ postingId: number | null }>(payoutPath);
+ assert.equal(afterReadOnlyPreview.postingId, null);
  const payoutPayload = { receiptIds, confirmed: true, feeAmount: "2.00", feeAccountId: expenseAccount.id };
  await expectStatus(await post(payoutPath, { ...payoutPayload, feeAmount: "1.99" }), 409, "Require an exact net payout");
  const payout = await post(payoutPath, payoutPayload);

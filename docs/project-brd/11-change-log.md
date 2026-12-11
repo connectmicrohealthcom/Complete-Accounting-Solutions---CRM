@@ -1,5 +1,15 @@
 # Change Log
 
+## 11 December 2026 — Customer and supplier VAT defaults
+
+- Save a VAT code, price entry mode and rounding preference for a named customer or supplier. The user can review or override copied values before posting.
+- Link the receivable or payable journal line to the saved party. Changing defaults leaves saved and posted documents as recorded.
+
+## 11 December 2026 — Card payout receipt preview
+
+- Paste a list with CAS receipt IDs and AED amounts to check it against a bank deposit and fee. The preview flags duplicates, missing receipts and amount mismatches.
+- An exact result selects the matching receipts for review. Posting continues to require confirmation and fresh ledger checks.
+
 ## 10 December 2026 — Bad-debt write-offs and further accounting permissions
 
 - Approved write-offs reduce unpaid customer balances and record the expense in a selected bad-debt account. The entry leaves VAT as originally posted. A reversal restores the customer balance.

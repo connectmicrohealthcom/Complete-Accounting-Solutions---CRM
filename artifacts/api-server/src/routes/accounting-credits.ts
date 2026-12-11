@@ -106,11 +106,11 @@ router.post(path, (req, res, next) => requireAccountingAccess(req.body?.purpose 
         referenceType: "accounting_credit", referenceId: id, source: "accounting_credit", createdBy: actor,
       }).returning();
       const addLine = (original: typeof source, cents: bigint, debit: boolean) => ({
-        journalEntryId: posting.id, accountId: original.accountId, description: reason, taxCode: original.taxCode,
+        journalEntryId: posting.id, accountId: original.accountId, counterpartyId: original.counterpartyId, description: reason, taxCode: original.taxCode,
         debit: debit ? formatMoney(cents) : "0.00", credit: debit ? "0.00" : formatMoney(cents),
       });
       const postingLines = [addLine(source, amount.minorUnits, !invoice)];
-      if (expense) postingLines.push({ journalEntryId: posting.id, accountId: expense.id, description: reason,
+      if (expense) postingLines.push({ journalEntryId: posting.id, accountId: expense.id, counterpartyId: null, description: reason,
         taxCode: null, debit: formatMoney(amount.minorUnits), credit: "0.00" });
       else if (net > 0n && revenueOrExpense) postingLines.push(addLine(revenueOrExpense, net, invoice));
       if (vat > 0n && tax) postingLines.push(addLine(tax, vat, invoice));

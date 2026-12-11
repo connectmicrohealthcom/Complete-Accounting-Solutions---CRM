@@ -1,6 +1,6 @@
 import { Router, type IRouter } from "express";
 import { and, desc, eq, getTableColumns, inArray } from "drizzle-orm";
-import { accountingDocumentDraftsTable as drafts, accountsTable, journalEntriesTable, journalLinesTable, taxCodesTable, db } from "@workspace/db";
+import { accountingDocumentDraftsTable as drafts, accountsTable, counterpartiesTable, journalEntriesTable, journalLinesTable, taxCodesTable, db } from "@workspace/db";
 import { assertOpenPeriod, audit, CLOSED_PERIOD_MESSAGE, ensureDefaultAccounts, isCalendarDate, parseLedgerAmount, type AccountingTransaction } from "../services/accounting";
 
 import { requireAccountingAccess } from "../services/accounting-access";
@@ -28,9 +28,10 @@ function parseDraft(body: Record<string, unknown>) {
       !Array.isArray(rawLines) || rawLines.length < 1 || rawLines.length > 50) return null;
 
   const taxCodeId = body.taxCodeId ?? null;
+  const counterpartyId = body.counterpartyId ?? null;
   const taxMode = body.taxMode ?? "exclusive";
   const roundVat = body.roundVat ?? false;
-  if ((taxCodeId !== null && !validId(taxCodeId)) ||
+  if ((taxCodeId !== null && !validId(taxCodeId)) || (counterpartyId !== null && !validId(counterpartyId)) ||
       (taxMode !== "inclusive" && taxMode !== "exclusive") || typeof roundVat !== "boolean") return null;
 
   let cents = 0n;
@@ -44,12 +45,24 @@ function parseDraft(body: Record<string, unknown>) {
     lines.push({ description, amount: formatMoney(amount.minorUnits) });
   }
   if (cents >= moneyLimit) return null;
-  return { kind, heading, partyName, reference, documentDate, dueDate, lines, subtotal: formatMoney(cents), taxCodeId, taxMode, roundVat } as const;
+  return { kind, heading, partyName, counterpartyId, reference, documentDate, dueDate, lines, subtotal: formatMoney(cents), taxCodeId, taxMode, roundVat } as const;
 }
 
 function validId(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 2147483647;
 }
+
+async function matchesParty(tx: AccountingTransaction, input: NonNullable<ReturnType<typeof parseDraft>>) {
+  if (input.counterpartyId === null) return true;
+  const [party] = await tx.select({ id: counterpartiesTable.id }).from(counterpartiesTable).where(and(
+    eq(counterpartiesTable.id, input.counterpartyId),
+    eq(counterpartiesTable.type, input.kind === "customer_invoice" ? "customer" : "vendor"),
+    eq(counterpartiesTable.name, input.partyName),
+  )).for("share");
+  return !!party;
+}
+
+const partyError = { error: "Choose a saved customer or supplier that matches this document type and name." };
 
 type DocumentAmounts = Pick<typeof drafts.$inferSelect, "taxCodeId" | "taxMode" | "lines">;
 
@@ -85,6 +98,7 @@ router.post(path, async (req, res) => {
 
   const actor = req.session.staffId!;
   const result = await db.transaction(async (tx) => {
+    if (!await matchesParty(tx, input)) return { status: 400, body: partyError };
     const amounts = await calculateTotals(tx, input);
     if (!amounts) return { status: 400, body: taxError };
     const [created] = await tx.insert(drafts).values({ ...input, totals: amounts.totals, requestKey, createdBy: actor })
@@ -121,6 +135,7 @@ router.put(`${path}/:id`, async (req, res) => {
     if (!prior) return { status: 404, body: { error: "Draft not found." } };
     if (prior.journalEntryId) return { status: 409, body: { error: "This document has already been posted." } };
     if (prior.version !== version) return { status: 409, body: { error: "This draft changed. Reload it before saving." } };
+    if (!await matchesParty(tx, input)) return { status: 400, body: partyError };
     const amounts = await calculateTotals(tx, input);
     if (!amounts) return { status: 400, body: taxError };
     const [updated] = await tx.update(drafts).set({ ...input, totals: amounts.totals, version: version + 1, updatedAt: new Date() })
@@ -179,7 +194,10 @@ router.post(`${path}/:id/post`, requireAccountingAccess("post_documents"), async
         journalEntryId: journal.id, accountId, description,
         debit: debit ? amount : "0.00", credit: debit ? "0.00" : amount, taxCode: code,
       });
-      const lines = [line(control.id, totals.total, invoice, `${draft.partyName} · ${draft.reference ?? draft.heading}`)];
+      const lines: Array<typeof journalLinesTable.$inferInsert> = [{
+        ...line(control.id, totals.total, invoice, `${draft.partyName} · ${draft.reference ?? draft.heading}`),
+        counterpartyId: draft.counterpartyId,
+      }];
       if (totals.net !== "0.00") lines.push(line(ledger.id, totals.net, !invoice, draft.heading));
       if (taxAccount && totals.vat !== "0.00") {
         lines.push(line(taxAccount.id, totals.vat, !invoice, invoice ? "Output VAT" : "Input VAT", totals.code));

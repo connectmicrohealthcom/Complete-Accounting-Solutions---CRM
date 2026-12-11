@@ -48,6 +48,69 @@ router.get(path, requireAccountingAccess("settle_card_payouts"), async (req, res
   res.json({ receipts: result.rows, postingId: prior?.id ?? null });
 });
 
+router.post(`${path}/preview`, requireAccountingAccess("settle_card_payouts"), async (req, res) => {
+  const id = Number(req.params.id);
+  const { statement, feeAmount } = req.body ?? {};
+  const fee = parseLedgerAmount(feeAmount);
+  if (!validId(id) || typeof statement !== "string" || Buffer.byteLength(statement, "utf8") > 32_000 || !fee) {
+    res.status(400).json({ error: "Enter a fee and paste a receipt list of up to 32 KB." }); return;
+  }
+  const rows = statement.replace(/^\uFEFF/, "").split(/\r\n|\n|\r/)
+    .map((line, index) => ({ line: line.trim(), row: index + 1 })).filter(({ line }) => line.length > 0);
+  const header = rows.shift();
+  if (!header || header.line.split(",").map((field) => field.trim().toLowerCase()).join(",") !== "receipt_id,amount" ||
+      rows.length < 1 || rows.length > 100) {
+    res.status(400).json({ error: "Use receipt_id,amount as the header and include 1 to 100 receipts." }); return;
+  }
+  const wanted = new Map<number, { expected: bigint; row: number }>();
+  const issues: Array<{ row: number; message: string }> = [];
+  for (const { line, row } of rows) {
+    const cells = line.split(",").map((field) => field.trim());
+    const receipt = Number(cells[0]);
+    const amount = parseLedgerAmount(cells[1]);
+    if (cells.length !== 2 || !/^\d+$/.test(cells[0]) || !validId(receipt) || !amount || amount.minorUnits <= 0n) {
+      issues.push({ row, message: "Enter a receipt ID and a positive AED amount with up to two decimals." });
+    } else if (wanted.has(receipt)) {
+      issues.push({ row, message: "This receipt appears more than once." });
+    } else {
+      wanted.set(receipt, { expected: amount.minorUnits, row });
+    }
+  }
+
+  const [deposit] = await db.select().from(deposits).where(eq(deposits.id, id));
+  const net = parseLedgerAmount(deposit?.amount);
+  if (!deposit || !net || net.minorUnits <= 0n || deposit.reconciliationStatus !== "unreconciled") {
+    res.status(409).json({ error: "Choose an unmatched bank deposit." }); return;
+  }
+
+  type Receipt = { id: number; date: string; description: string; amount: string };
+  const matching = wanted.size ? await db.execute<Receipt>(sql`
+    SELECT receipt.id, original.entry_date AS date, original.description, receipt.debit AS amount
+    ${eligibleReceipts(deposit.transactionDate)}
+    AND receipt.id IN (${sql.join([...wanted.keys()].map((receiptId) => sql`${receiptId}`), sql`, `)})
+  `) : null;
+  const found = new Map(matching?.rows.map((receipt) => [receipt.id, receipt]) ?? []);
+  const receipts: Receipt[] = [];
+  let gross = 0n;
+  for (const [id, { expected, row }] of wanted) {
+    const actual = found.get(id);
+    if (!actual) {
+      issues.push({ row, message: `Receipt #${id} is missing, already settled or outside the deposit date.` });
+    } else if (expected !== parseLedgerAmount(actual.amount)?.minorUnits) {
+      issues.push({ row, message: `Receipt #${id} is AED ${actual.amount} in CAS. Check the statement amount.` });
+    } else {
+      gross += expected;
+      receipts.push(actual);
+    }
+  }
+  const difference = gross - fee.minorUnits - net.minorUnits;
+  res.json({
+    receipts, issues: issues.sort((first, second) => first.row - second.row),
+    gross: formatMoney(gross), fee: formatMoney(fee.minorUnits), deposit: formatMoney(net.minorUnits),
+    difference: formatMoney(difference), exact: issues.length === 0 && difference === 0n && gross < moneyLimit,
+  });
+});
+
 router.post(path, requireAccountingAccess("settle_card_payouts"), async (req, res) => {
   const id = Number(req.params.id);
   const { receiptIds, feeAmount, feeAccountId, confirmed } = req.body ?? {};
