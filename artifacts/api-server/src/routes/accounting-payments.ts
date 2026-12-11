@@ -1,7 +1,7 @@
 import { Router, type IRouter, type Request, type Response } from "express";
 import { and, desc, eq, sql } from "drizzle-orm";
 import {
-  accountingPaymentsTable as payments, db, journalEntriesTable, journalLinesTable,
+  accountingPaymentBatchesTable as batches, accountingPaymentsTable as payments, db, journalEntriesTable, journalLinesTable,
   paymentApproversTable, staffTable,
 } from "@workspace/db";
 import { requireRole } from "../middleware/auth";
@@ -33,8 +33,9 @@ router.get(path, async (req, res) => {
   const [balances, accounts, history, canApprove] = await Promise.all([
     openPaymentBalances(db),
     paymentFundsAccounts(db),
-    db.select({ payment: payments, source: journalEntriesTable.description, sourceJournalId: journalEntriesTable.id })
+    db.select({ payment: payments, batchPostingId: batches.postingId, source: journalEntriesTable.description, sourceJournalId: journalEntriesTable.id })
       .from(payments)
+      .leftJoin(batches, eq(batches.id, payments.batchId))
       .innerJoin(journalLinesTable, eq(journalLinesTable.id, payments.sourceLineId))
       .innerJoin(journalEntriesTable, eq(journalEntriesTable.id, journalLinesTable.journalEntryId))
       .orderBy(sql`CASE WHEN ${payments.status} = 'pending' THEN 0 ELSE 1 END`, desc(payments.id)),
@@ -42,7 +43,7 @@ router.get(path, async (req, res) => {
   ]);
   res.json({
     balances, accounts, canApprove, canManageApprovers: req.session.role === "admin",
-    history: history.map((row) => ({ ...row, canCancel: canApprove || row.payment.recordedBy === req.session.staffId })),
+    history: history.map(({ batchPostingId, ...row }) => ({ ...row, payment: { ...row.payment, postingId: row.payment.postingId ?? batchPostingId }, canCancel: canApprove || row.payment.recordedBy === req.session.staffId })),
   });
 });
 
@@ -112,6 +113,7 @@ async function decide(req: Request, res: Response, action: "approve" | "cancel")
       const actor = req.session.staffId!;
       const [initial] = await tx.select().from(payments).where(eq(payments.id, id));
       if (!initial) throw new PaymentError("The payment was not found.", 404);
+      if (initial.batchId !== null) throw new PaymentError("Approve or cancel the entire split payment.");
       await lockPaymentSource(tx, initial.sourceLineId);
       const [payment] = await tx.select().from(payments).where(eq(payments.id, id));
       if (action === "approve" || payment.recordedBy !== actor) {

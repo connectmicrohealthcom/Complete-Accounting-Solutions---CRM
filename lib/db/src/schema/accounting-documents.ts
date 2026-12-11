@@ -1,5 +1,5 @@
 import { boolean, date, integer, jsonb, numeric, serial, text, timestamp, uuid } from "drizzle-orm/pg-core";
-import { journalEntriesTable, taxCodesTable } from "./accounting";
+import { counterpartiesTable, journalEntriesTable, taxCodesTable } from "./accounting";
 import { casPrivateSchema } from "./sessions";
 
 export const accountingDocumentDraftsTable = casPrivateSchema.table("accounting_document_drafts", {
@@ -8,6 +8,7 @@ export const accountingDocumentDraftsTable = casPrivateSchema.table("accounting_
   kind: text("kind", { enum: ["customer_invoice", "supplier_bill"] }).notNull(),
   heading: text("heading").notNull(),
   partyName: text("party_name").notNull(),
+  counterpartyId: integer("counterparty_id").references(() => counterpartiesTable.id),
   reference: text("reference"),
   documentDate: date("document_date").notNull(),
   dueDate: date("due_date"),

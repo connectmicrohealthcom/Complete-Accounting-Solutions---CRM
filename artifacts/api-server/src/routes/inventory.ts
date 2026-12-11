@@ -1,5 +1,6 @@
 import { Router, type IRouter } from "express";
 import { eq, ilike } from "drizzle-orm";
+import { recordStockMovement } from "../services/inventory-movements";
 import { db, productsTable } from "@workspace/db";
 import {
   CreateProductBody,
@@ -54,11 +55,14 @@ router.post("/products", async (req, res): Promise<void> => {
   const parsed = CreateProductBody.safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
 
-  const [product] = await db.insert(productsTable).values({
-    ...parsed.data,
-    costPrice: parsed.data.costPrice == null ? null : String(parsed.data.costPrice),
-    price: String(parsed.data.price),
-  }).returning();
+  const product = await db.transaction(async (tx) => {
+    const [created] = await tx.insert(productsTable).values({
+      ...parsed.data, costPrice: parsed.data.costPrice == null ? null : String(parsed.data.costPrice),
+      price: String(parsed.data.price),
+    }).returning();
+    await recordStockMovement(tx, created, 0, { reason: "opening", actorId: req.session.staffId });
+    return created;
+  });
   res.status(201).json(formatProduct(product));
 });
 
@@ -70,11 +74,17 @@ router.patch("/products/:id", async (req, res): Promise<void> => {
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
 
   const { costPrice, price, ...rest } = parsed.data;
-  const [product] = await db.update(productsTable).set({
-    ...rest,
-    ...(costPrice !== undefined ? { costPrice: costPrice == null ? null : String(costPrice) } : {}),
-    ...(price !== undefined ? { price: String(price) } : {}),
-  }).where(eq(productsTable.id, params.data.id)).returning();
+  const product = await db.transaction(async (tx) => {
+    const [prior] = await tx.select().from(productsTable).where(eq(productsTable.id, params.data.id)).for("update");
+    if (!prior) return null;
+    const [updated] = await tx.update(productsTable).set({
+      ...rest,
+      ...(costPrice !== undefined ? { costPrice: costPrice == null ? null : String(costPrice) } : {}),
+      ...(price !== undefined ? { price: String(price) } : {}),
+    }).where(eq(productsTable.id, params.data.id)).returning();
+    await recordStockMovement(tx, updated, prior.stockQuantity, { reason: "quantity_edit", actorId: req.session.staffId });
+    return updated;
+  });
   if (!product) { res.status(404).json({ error: "Not found" }); return; }
   res.json(formatProduct(product));
 });
@@ -94,11 +104,15 @@ router.patch("/products/:id/stock", async (req, res): Promise<void> => {
   const parsed = AdjustStockBody.safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
 
-  const [existing] = await db.select().from(productsTable).where(eq(productsTable.id, params.data.id));
-  if (!existing) { res.status(404).json({ error: "Not found" }); return; }
-
-  const newQty = Math.max(0, existing.stockQuantity + parsed.data.adjustment);
-  const [product] = await db.update(productsTable).set({ stockQuantity: newQty }).where(eq(productsTable.id, params.data.id)).returning();
+  const product = await db.transaction(async (tx) => {
+    const [existing] = await tx.select().from(productsTable).where(eq(productsTable.id, params.data.id)).for("update");
+    if (!existing) return null;
+    const stockQuantity = Math.max(0, existing.stockQuantity + parsed.data.adjustment);
+    const [updated] = await tx.update(productsTable).set({ stockQuantity }).where(eq(productsTable.id, params.data.id)).returning();
+    await recordStockMovement(tx, updated, existing.stockQuantity, { reason: "legacy_adjustment", actorId: req.session.staffId });
+    return updated;
+  });
+  if (!product) { res.status(404).json({ error: "Not found" }); return; }
   res.json(formatProduct(product));
 });
 

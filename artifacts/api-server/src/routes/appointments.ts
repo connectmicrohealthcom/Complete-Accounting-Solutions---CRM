@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { eq, and, gte, lte, desc, or, ilike, inArray, ne } from "drizzle-orm";
+import { eq, and, gte, lte, desc, or, ilike, inArray, ne, isNull } from "drizzle-orm";
 import {
   db,
   appointmentsTable,
@@ -134,7 +134,7 @@ async function buildAppointmentResponse(appt: typeof appointmentsTable.$inferSel
   const [sale] = await db
     .select()
     .from(salesTable)
-    .where(eq(salesTable.appointmentId, appt.id))
+    .where(and(eq(salesTable.appointmentId, appt.id), isNull(salesTable.voidedAt)))
     .limit(1);
 
   return {
@@ -331,7 +331,7 @@ router.get("/appointments", async (req, res): Promise<void> => {
     const matchingSales = await db
       .select({ appointmentId: salesTable.appointmentId })
       .from(salesTable)
-      .where(eq(salesTable.paymentMethod, paymentMethod as any));
+      .where(and(eq(salesTable.paymentMethod, paymentMethod as any), isNull(salesTable.voidedAt)));
     paymentApptIds = matchingSales
       .map(s => s.appointmentId)
       .filter((id): id is number => id !== null);

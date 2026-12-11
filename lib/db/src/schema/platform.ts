@@ -1,6 +1,7 @@
-import { boolean, foreignKey, index, integer, jsonb, primaryKey, serial, text, timestamp } from "drizzle-orm/pg-core";
+import { boolean, foreignKey, index, integer, jsonb, numeric, primaryKey, serial, text, timestamp } from "drizzle-orm/pg-core";
 import { casPrivateSchema } from "./sessions";
 import { staffTable } from "./staff";
+import { servicesTable } from "./services";
 
 export const organizationRoles = ["owner", "manager", "member"] as const;
 export const platformModules = ["salon", "accounting", "crm"] as const;
@@ -54,3 +55,16 @@ export const organizationSettingsAuditTable = casPrivateSchema.table("organizati
   after: jsonb("after_data").$type<Settings>().notNull(),
   recordedAt: timestamp("recorded_at", { withTimezone: true }).defaultNow().notNull(),
 });
+
+export const organizationServiceCatalogTable = casPrivateSchema.table("organization_service_catalog", {
+  id: serial("id").primaryKey(),
+  organizationId: integer("organization_id").notNull().references(() => organizationsTable.id),
+  sourceServiceId: integer("source_service_id").unique().references(() => servicesTable.id, { onDelete: "set null" }),
+  name: text("name").notNull(),
+  description: text("description"),
+  categoryName: text("category_name"),
+  duration: integer("duration").notNull(),
+  price: numeric("price", { precision: 10, scale: 2 }).notNull(),
+  currency: text("currency").notNull(),
+  active: boolean("active").notNull(),
+}, (table) => [index("organization_service_catalog_org_idx").on(table.organizationId, table.id)]);

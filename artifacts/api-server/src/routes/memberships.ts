@@ -1,5 +1,6 @@
+import { lockSalonBalance, postSalonPrepaidReceipt, postSalonPrepaidUse, salonDate, salonPurchaseStatuses, sendSalonPrepaidError, SalonPrepaidError } from "../services/salon-prepaid";
 import { Router, type IRouter } from "express";
-import { eq, and, desc } from "drizzle-orm";
+import { eq, and, desc, sql } from "drizzle-orm";
 import {
   db,
   membershipPlansTable,
@@ -133,29 +134,23 @@ router.post("/client-memberships", async (req, res): Promise<void> => {
   expiry.setDate(expiry.getDate() + plan.validityDays);
   const expiryDate = expiry.toISOString().split("T")[0];
 
-  const [membership] = await db.insert(clientMembershipsTable).values({
-    clientId,
-    planId,
-    startDate,
-    expiryDate,
-    amountPaid: String(plan.price),
-    paymentMethod,
-    status: "active",
-  }).returning();
-
-  if (plan.loyaltyPointsBonus > 0) {
-    await db.update(clientsTable)
-      .set({ loyaltyPoints: client.loyaltyPoints + plan.loyaltyPointsBonus })
-      .where(eq(clientsTable.id, clientId));
-  }
-
-  res.status(201).json({
-    ...membership,
-    amountPaid: Number(membership.amountPaid),
-    planName: plan.name,
-    clientName: client.name,
-    purchasedAt: membership.purchasedAt.toISOString(),
-  });
+  try {
+    const membership = await db.transaction(async (tx) => {
+      const [row] = await tx.insert(clientMembershipsTable).values({
+        clientId, planId, startDate, expiryDate, amountPaid: String(plan.price), paymentMethod, status: "active",
+      }).returning();
+      const limits = await tx.select({ serviceId: membershipPlanServicesTable.serviceId, quantity: membershipPlanServicesTable.quantity })
+        .from(membershipPlanServicesTable).where(eq(membershipPlanServicesTable.planId, planId));
+      await postSalonPrepaidReceipt(tx, { kind: "membership", saleId: row.id, customerName: client.name,
+        amount: row.amountPaid, method: paymentMethod, date: salonDate(row.purchasedAt), expiryDate, limits, actor: req.session.staffId });
+      if (plan.loyaltyPointsBonus > 0) {
+        await tx.update(clientsTable).set({ loyaltyPoints: sql`${clientsTable.loyaltyPoints} + ${plan.loyaltyPointsBonus}` }).where(eq(clientsTable.id, clientId));
+      }
+      return row;
+    });
+    res.status(201).json({ ...membership, amountPaid: Number(membership.amountPaid), planName: plan.name,
+      clientName: client.name, purchasedAt: membership.purchasedAt.toISOString() });
+  } catch (error) { sendSalonPrepaidError(error, res); }
 });
 
 router.get("/clients/:id/memberships", async (req, res): Promise<void> => {
@@ -169,6 +164,7 @@ router.get("/clients/:id/memberships", async (req, res): Promise<void> => {
     .where(eq(clientMembershipsTable.clientId, clientId))
     .orderBy(desc(clientMembershipsTable.purchasedAt));
 
+  const statuses = await salonPurchaseStatuses("membership", memberships.map((row) => row.client_memberships.id));
   const result = await Promise.all(memberships.map(async (row) => {
     const m = row.client_memberships;
     const plan = row.membership_plans;
@@ -191,7 +187,7 @@ router.get("/clients/:id/memberships", async (req, res): Promise<void> => {
     }
 
     const today = new Date().toISOString().split("T")[0];
-    const status = m.status === "cancelled" ? "cancelled" : m.expiryDate < today ? "expired" : "active";
+    const status = statuses.get(m.id) ?? (m.status === "cancelled" ? "cancelled" : m.expiryDate < today ? "expired" : "active");
 
     return {
       id: m.id,
@@ -223,33 +219,29 @@ router.post("/client-memberships/:id/use", async (req, res): Promise<void> => {
   const parsed = RecordUsageBody.safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
 
-  const [membership] = await db.select().from(clientMembershipsTable).where(eq(clientMembershipsTable.id, membershipId));
-  if (!membership) { res.status(404).json({ error: "Membership not found" }); return; }
-
-  const today = new Date().toISOString().split("T")[0];
-  if (membership.status !== "active" || membership.expiryDate < today) {
-    res.status(409).json({ error: "Membership is expired or inactive" });
-    return;
-  }
-
-  const [included] = await db.select().from(membershipPlanServicesTable)
-    .where(and(eq(membershipPlanServicesTable.planId, membership.planId), eq(membershipPlanServicesTable.serviceId, parsed.data.serviceId)));
-  if (!included) { res.status(400).json({ error: "Service is not included in this membership" }); return; }
-
-  const used = await db.select().from(clientMembershipUsageTable)
-    .where(and(eq(clientMembershipUsageTable.clientMembershipId, membershipId), eq(clientMembershipUsageTable.serviceId, parsed.data.serviceId)));
-  if (used.length >= included.quantity) {
-    res.status(409).json({ error: "No remaining uses for this service" });
-    return;
-  }
-
-  await db.insert(clientMembershipUsageTable).values({
-    clientMembershipId: membershipId,
-    serviceId: parsed.data.serviceId,
-    notes: parsed.data.notes,
-  });
-
-  res.json({ success: true, remaining: included.quantity - used.length - 1 });
+  try {
+    const remaining = await db.transaction(async (tx) => {
+      const [membership] = await tx.select().from(clientMembershipsTable).where(eq(clientMembershipsTable.id, membershipId)).for("update");
+      if (!membership) throw new SalonPrepaidError("Membership not found", 404);
+      const today = salonDate();
+      if (membership.status !== "active" || membership.startDate > today || membership.expiryDate < today) {
+        throw new SalonPrepaidError("Membership is expired or inactive");
+      }
+      const posted = await lockSalonBalance(tx, "membership", membershipId);
+      const limits = posted?.serviceLimits ?? await tx.select({ serviceId: membershipPlanServicesTable.serviceId, quantity: membershipPlanServicesTable.quantity })
+        .from(membershipPlanServicesTable).where(eq(membershipPlanServicesTable.planId, membership.planId));
+      const quantity = limits.filter((row) => row.serviceId === parsed.data.serviceId).reduce((sum, row) => sum + row.quantity, 0);
+      if (!quantity) throw new SalonPrepaidError("Service is not included in this membership", 400);
+      const used = await tx.select({ serviceId: clientMembershipUsageTable.serviceId }).from(clientMembershipUsageTable)
+        .where(eq(clientMembershipUsageTable.clientMembershipId, membershipId));
+      const usedForService = used.filter((row) => row.serviceId === parsed.data.serviceId).length;
+      if (usedForService >= quantity) throw new SalonPrepaidError("No remaining uses for this service");
+      const [usage] = await tx.insert(clientMembershipUsageTable).values({ clientMembershipId: membershipId, serviceId: parsed.data.serviceId, notes: parsed.data.notes }).returning({ id: clientMembershipUsageTable.id });
+      await postSalonPrepaidUse(tx, posted, used.length + 1, usage.id, req.session.staffId);
+      return quantity - usedForService - 1;
+    });
+    res.json({ success: true, remaining });
+  } catch (error) { sendSalonPrepaidError(error, res); }
 });
 
 router.get("/memberships/sales", async (_req, res): Promise<void> => {
@@ -260,11 +252,12 @@ router.get("/memberships/sales", async (_req, res): Promise<void> => {
     .leftJoin(membershipPlansTable, eq(clientMembershipsTable.planId, membershipPlansTable.id))
     .orderBy(desc(clientMembershipsTable.purchasedAt));
 
-  const today = new Date().toISOString().split("T")[0];
+  const today = salonDate();
+  const statuses = await salonPurchaseStatuses("membership", sales.map((row) => row.client_memberships.id));
 
   res.json(sales.map((row) => {
     const m = row.client_memberships;
-    const status = m.status === "cancelled" ? "cancelled" : m.expiryDate < today ? "expired" : "active";
+    const status = statuses.get(m.id) ?? (m.status === "cancelled" ? "cancelled" : m.expiryDate < today ? "expired" : "active");
     return {
       id: m.id,
       clientId: m.clientId,

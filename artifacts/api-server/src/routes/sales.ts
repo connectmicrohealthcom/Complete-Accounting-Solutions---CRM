@@ -1,7 +1,10 @@
 import { Router, type IRouter } from "express";
-import { eq, and, gte, lte, sql, desc } from "drizzle-orm";
-import { db, salesTable, saleItemsTable, staffTable, clientsTable, clientsTable as ct, servicesTable, productsTable, appointmentsTable } from "@workspace/db";
-import { CLOSED_PERIOD_MESSAGE, postSaleTx } from "../services/accounting";
+import { eq, and, gte, lte, sql, desc, isNull } from "drizzle-orm";
+import { db, salesTable, saleItemsTable, staffTable, clientsTable, clientsTable as ct, servicesTable, productsTable, appointmentsTable, accountingWalletCheckoutsTable, walletTransactionsTable } from "@workspace/db";
+import { allocateGiftWallet, postWalletSale, salonPrepaidEnabled, sendSalonPrepaidError, SalonPrepaidError, type WalletAllocation } from "../services/salon-prepaid";
+import { formatMoney } from "../services/document-vat";
+import { recordStockMovement } from "../services/inventory-movements";
+import { CLOSED_PERIOD_MESSAGE, parseLedgerAmount, postSaleTx } from "../services/accounting";
 import {
   CreateSaleBody,
   GetSaleParams,
@@ -78,18 +81,17 @@ router.post("/sales", async (req, res): Promise<void> => {
       const [staff] = await tx.select().from(staffTable).where(eq(staffTable.id, saleData.staffId));
       if (!staff || !staff.isActive) throw new Error("STAFF_NOT_ACTIVE");
 
-      if (saleData.clientId != null) {
-        const [client] = await tx.select().from(clientsTable).where(eq(clientsTable.id, saleData.clientId));
-        if (!client) throw new Error("CLIENT_NOT_FOUND");
-      }
-
       if (saleData.appointmentId != null) {
-        const [appointment] = await tx.select().from(appointmentsTable).where(eq(appointmentsTable.id, saleData.appointmentId));
+        const [appointment] = await tx.select().from(appointmentsTable).where(eq(appointmentsTable.id, saleData.appointmentId)).for("update");
         if (!appointment) throw new Error("APPOINTMENT_NOT_FOUND");
         if (["cancelled", "no_show"].includes(appointment.status)) throw new Error("APPOINTMENT_CLOSED");
-        const [existingSale] = await tx.select({ id: salesTable.id }).from(salesTable).where(eq(salesTable.appointmentId, saleData.appointmentId)).limit(1);
+        const [existingSale] = await tx.select({ id: salesTable.id }).from(salesTable).where(and(eq(salesTable.appointmentId, saleData.appointmentId), isNull(salesTable.voidedAt))).limit(1);
         if (existingSale) throw new Error("APPOINTMENT_ALREADY_SOLD");
       }
+
+      const [client] = saleData.clientId == null ? [] : await tx.select().from(clientsTable)
+        .where(eq(clientsTable.id, saleData.clientId)).for("update");
+      if (saleData.clientId != null && !client) throw new Error("CLIENT_NOT_FOUND");
 
       const authoritativeItems: Array<typeof items[number] & { unitPrice: number }> = [];
       for (const item of items) {
@@ -112,26 +114,19 @@ router.post("/sales", async (req, res): Promise<void> => {
       if (discount > subtotal) throw new Error("DISCOUNT_EXCEEDS_SUBTOTAL");
       const total = Math.round((subtotal - discount) * 100) / 100;
 
+      let walletAllocation: WalletAllocation | undefined;
       if (saleData.paymentMethod === "wallet") {
         if (saleData.clientId == null) throw new Error("WALLET_CLIENT_REQUIRED");
-        const [client] = await tx.select().from(clientsTable).where(eq(clientsTable.id, saleData.clientId));
-        if (!client || Number(client.walletBalance) < total) throw new Error("INSUFFICIENT_WALLET_BALANCE");
+        const wallet = parseLedgerAmount(client?.walletBalance);
+        const spent = parseLedgerAmount(total);
+        if (!client || !wallet || !spent || wallet.minorUnits < spent.minorUnits) throw new Error("INSUFFICIENT_WALLET_BALANCE");
+        if (salonPrepaidEnabled()) walletAllocation = await allocateGiftWallet(tx, client.id, wallet.minorUnits, spent.minorUnits);
       }
 
       if (saleData.paymentMethod === "loyalty_points") {
         if (saleData.clientId == null) throw new Error("LOYALTY_CLIENT_REQUIRED");
         if (!Number.isInteger(total)) throw new Error("LOYALTY_TOTAL_MUST_BE_WHOLE_POINTS");
-        const [client] = await tx.select().from(clientsTable).where(eq(clientsTable.id, saleData.clientId));
         if (!client || client.loyaltyPoints < total) throw new Error("INSUFFICIENT_LOYALTY_POINTS");
-        await tx.update(clientsTable).set({ loyaltyPoints: client.loyaltyPoints - total }).where(eq(clientsTable.id, client.id));
-      }
-
-      for (const item of authoritativeItems.filter(i => i.type === "product")) {
-        const updated = await tx.update(productsTable)
-          .set({ stockQuantity: sql`${productsTable.stockQuantity} - ${item.quantity}` })
-          .where(and(eq(productsTable.id, item.referenceId!), gte(productsTable.stockQuantity, item.quantity)))
-          .returning({ id: productsTable.id });
-        if (!updated.length) throw new Error("INSUFFICIENT_STOCK");
       }
 
       const [sale] = await tx.insert(salesTable).values({
@@ -140,6 +135,17 @@ router.post("/sales", async (req, res): Promise<void> => {
         discount: String(discount),
         total: String(total),
       }).returning();
+
+      for (const item of authoritativeItems.filter(i => i.type === "product").sort((a, b) => a.referenceId! - b.referenceId!)) {
+        const updated = await tx.update(productsTable)
+          .set({ stockQuantity: sql`${productsTable.stockQuantity} - ${item.quantity}` })
+          .where(and(eq(productsTable.id, item.referenceId!), gte(productsTable.stockQuantity, item.quantity)))
+          .returning({ id: productsTable.id, name: productsTable.name, stockQuantity: productsTable.stockQuantity });
+        if (!updated.length) throw new Error("INSUFFICIENT_STOCK");
+        await recordStockMovement(tx, updated[0], updated[0].stockQuantity + item.quantity, {
+          reason: "sale", actorId: req.session.staffId, sourceId: sale.id,
+        });
+      }
 
       await tx.insert(saleItemsTable).values(authoritativeItems.map((item) => ({
         saleId: sale.id,
@@ -151,23 +157,33 @@ router.post("/sales", async (req, res): Promise<void> => {
         totalPrice: String(item.unitPrice * item.quantity),
       })));
 
-      if (saleData.clientId) {
-        const [client] = await tx.select().from(clientsTable).where(eq(clientsTable.id, saleData.clientId));
-        if (client) {
-          const earnedPoints = ["loyalty_points", "wallet"].includes(saleData.paymentMethod) ? 0 : Math.floor(total);
-          const spentPoints = saleData.paymentMethod === "loyalty_points" ? total : 0;
-          const spentWallet = saleData.paymentMethod === "wallet" ? total : 0;
-          await tx.update(clientsTable).set({
-            totalSpent: String(Number(client.totalSpent) + total),
-            visitCount: client.visitCount + 1,
-            lastVisit: new Date(),
-            loyaltyPoints: client.loyaltyPoints - spentPoints + earnedPoints,
-            walletBalance: String(Number(client.walletBalance) - spentWallet),
-          }).where(eq(clientsTable.id, client.id));
+      let debitId: number | undefined;
+      if (client) {
+        const earnedPoints = ["loyalty_points", "wallet"].includes(saleData.paymentMethod) ? 0 : Math.floor(total);
+        const spentPoints = saleData.paymentMethod === "loyalty_points" ? total : 0;
+        const walletBalance = formatMoney(parseLedgerAmount(client.walletBalance)!.minorUnits -
+          (saleData.paymentMethod === "wallet" ? parseLedgerAmount(sale.total)!.minorUnits : 0n));
+        await tx.update(clientsTable).set({
+          totalSpent: String(Number(client.totalSpent) + total),
+          visitCount: client.visitCount + 1,
+          lastVisit: new Date(),
+          loyaltyPoints: client.loyaltyPoints - spentPoints + earnedPoints,
+          walletBalance,
+        }).where(eq(clientsTable.id, client.id));
+        if (walletAllocation) {
+          const [debit] = await tx.insert(walletTransactionsTable).values({
+            clientId: client.id, type: "debit", amount: sale.total, balanceAfter: walletBalance,
+            description: `Wallet checkout #${sale.id}`, referenceType: "sale", referenceId: sale.id,
+          }).returning({ id: walletTransactionsTable.id });
+          debitId = debit.id;
         }
       }
 
-      await postSaleTx(tx, sale.id, (req as any).session?.staffId);
+      const journalId = walletAllocation ? await postWalletSale(tx, sale.id, walletAllocation, req.session.staffId)
+        : await postSaleTx(tx, sale.id, req.session.staffId);
+      if (walletAllocation && debitId !== undefined) await tx.insert(accountingWalletCheckoutsTable).values({
+        saleId: sale.id, journalId, debitId, giftDebits: walletAllocation.giftDebits,
+      });
 
       if (saleData.appointmentId != null) {
         await tx.update(appointmentsTable)
@@ -180,6 +196,7 @@ router.post("/sales", async (req, res): Promise<void> => {
 
     res.status(201).json(await buildSaleResponse(result));
   } catch (error) {
+    if (error instanceof SalonPrepaidError) { sendSalonPrepaidError(error, res); return; }
     const messages: Record<string, [number, string]> = {
       ACCOUNTING_PERIOD_CLOSED: [409, CLOSED_PERIOD_MESSAGE],
       STAFF_NOT_ACTIVE: [400, "Staff member is not active"],
@@ -210,7 +227,7 @@ router.get("/sales/summary", async (req, res): Promise<void> => {
   const query = GetSalesSummaryQueryParams.safeParse(req.query);
   if (!query.success) { res.status(400).json({ error: query.error.message }); return; }
 
-  const conditions: any[] = [];
+  const conditions = [isNull(salesTable.voidedAt)];
   if (query.data.from) conditions.push(gte(salesTable.createdAt, new Date(query.data.from)));
   if (query.data.to) { const toDate = new Date(query.data.to); toDate.setHours(23, 59, 59, 999); conditions.push(lte(salesTable.createdAt, toDate)); }
   const sales = await db.select().from(salesTable).where(conditions.length ? and(...conditions) : undefined);

@@ -3,7 +3,7 @@ import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod/v4";
 import {
   db, organizationsTable, organizationMembershipsTable, organizationModulesTable,
-  organizationFeaturesTable, organizationSettingsAuditTable, platformModules, organizationRoles,
+  organizationFeaturesTable, organizationSettingsAuditTable, organizationServiceCatalogTable, platformModules, organizationRoles,
 } from "@workspace/db";
 import { requireAuth } from "../middleware/auth";
 
@@ -89,6 +89,35 @@ router.get(`${path}/:slug/modules/:module`, async (req, res) => {
     return;
   }
   res.json({ module: module.data, features: result.features });
+});
+
+router.get(`${path}/:slug/service-catalog`, async (req, res) => {
+  const slug = slugFormat.safeParse(req.params.slug);
+  if (!slug.success) { res.status(404).json({ error: "Organization not found." }); return; }
+  const result = await db.transaction(async (tx) => {
+    const [org] = await organizationScope(tx, req.session.staffId!, slug.data).for("share");
+    if (!org) return { status: 404 as const };
+    const [salon] = await tx.select({ enabled: organizationModulesTable.enabled }).from(organizationModulesTable)
+      .where(and(eq(organizationModulesTable.organizationId, org.id), eq(organizationModulesTable.module, "salon"))).for("share");
+    if (!salon?.enabled) return { status: 403 as const };
+    const services = await tx.select({
+      id: organizationServiceCatalogTable.id,
+      name: organizationServiceCatalogTable.name,
+      description: organizationServiceCatalogTable.description,
+      categoryName: organizationServiceCatalogTable.categoryName,
+      duration: organizationServiceCatalogTable.duration,
+      price: organizationServiceCatalogTable.price,
+      currency: organizationServiceCatalogTable.currency,
+      active: organizationServiceCatalogTable.active,
+    }).from(organizationServiceCatalogTable)
+      .where(eq(organizationServiceCatalogTable.organizationId, org.id)).orderBy(organizationServiceCatalogTable.name, organizationServiceCatalogTable.id);
+    return { status: 200 as const, services };
+  });
+  if (result.status !== 200) {
+    res.status(result.status).json({ error: result.status === 404 ? "Organization not found." : "The salon module is unavailable for this organization." });
+    return;
+  }
+  res.json(result.services);
 });
 
 router.patch(`${path}/:slug/settings`, async (req, res) => {
