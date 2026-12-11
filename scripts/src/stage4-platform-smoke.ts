@@ -21,9 +21,9 @@ function request(path: string, cookie?: string, method = "GET", body?: object) {
 }
 
 async function expectStatus<T = unknown>(response: Response, expected: number) {
-  const payload = await response.json();
-  assert.equal(response.status, expected, JSON.stringify(payload));
-  return payload as T;
+  const body = await response.text();
+  assert.equal(response.status, expected, `${response.url} returned ${body.replace(/<[^>]+>/g, " ").slice(0, 1600)}`);
+  return JSON.parse(body) as T;
 }
 
 async function main() {

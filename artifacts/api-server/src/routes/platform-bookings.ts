@@ -39,7 +39,7 @@ async function bookingScope(tx: PlatformTransaction, staffId: number, slug: stri
 }
 
 async function lockStaffCalendar(tx: PlatformTransaction, organizationId: number, staffId: number) {
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`organization-booking:${organizationId}:${staffId}`}, 0))`);
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`organization-booking:${organizationId}:${staffId}`}::text COLLATE "C", 0))`);
 }
 
 type BookingWriteResult = { status: 200 | 201; row: typeof bookings.$inferSelect }
@@ -105,7 +105,7 @@ router.post(path, async (req, res) => {
     const [staff] = await tx.select({ id: staffTable.id }).from(memberships)
       .innerJoin(staffTable, eq(staffTable.id, memberships.staffId))
       .where(and(eq(memberships.organizationId, organizationId), eq(memberships.staffId, data.staffId),
-        eq(memberships.active, true), inArray(memberships.role, organizationRoles), eq(staffTable.isActive, true))).for("share", { of: memberships });
+        eq(memberships.active, true), inArray(memberships.role, organizationRoles), eq(staffTable.isActive, true))).for("share");
     if (!staff || !service || service.duration <= 0 || service.currency !== scope.org.currency) return { status: 409 as const };
     const endsAt = new Date(data.startsAt.getTime() + service.duration * 60_000);
     const [overlap] = await tx.select({ id: bookings.id }).from(bookings).where(and(
