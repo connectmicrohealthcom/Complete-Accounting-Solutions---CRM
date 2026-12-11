@@ -2,41 +2,19 @@ import { Router, type IRouter } from "express";
 import { and, eq, inArray } from "drizzle-orm";
 import { z } from "zod/v4";
 import {
-  db, organizationsTable, organizationMembershipsTable, organizationModulesTable,
-  organizationFeaturesTable, organizationSettingsAuditTable, organizationServiceCatalogTable, platformModules, organizationRoles,
+  db, organizationsTable, organizationModulesTable,
+  organizationFeaturesTable, organizationSettingsAuditTable, organizationServiceCatalogTable, platformModules,
 } from "@workspace/db";
 import { requireAuth } from "../middleware/auth";
+import { canManageOrganization, hasSalonModule, organizationScope, organizationSlug } from "../services/platform-scope";
+import platformBookingRouter from "./platform-bookings";
 
 const router: IRouter = Router();
 const path = "/platform/organizations";
 router.use(path, requireAuth);
 
-const scope = {
-  id: organizationsTable.id,
-  slug: organizationsTable.slug,
-  name: organizationsTable.name,
-  timeZone: organizationsTable.timeZone,
-  currency: organizationsTable.currency,
-  role: organizationMembershipsTable.role,
-};
+router.use(path, platformBookingRouter);
 
-type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
-
-function organizationScope(reader: typeof db | Transaction, staffId: number, slug?: string) {
-  return reader.select(scope).from(organizationMembershipsTable)
-    .innerJoin(organizationsTable, eq(organizationsTable.id, organizationMembershipsTable.organizationId))
-    .where(and(
-      eq(organizationMembershipsTable.staffId, staffId),
-      eq(organizationMembershipsTable.active, true),
-      inArray(organizationMembershipsTable.role, organizationRoles),
-      eq(organizationsTable.active, true),
-      slug === undefined ? undefined : eq(organizationsTable.slug, slug),
-    ));
-}
-
-type Role = typeof organizationRoles[number];
-const canEdit = (role: Role) => role === "owner" || role === "manager";
-const slugFormat = z.string().max(80).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
 const currencies = new Set(Intl.supportedValuesOf("currency"));
 const SettingsUpdate = z.strictObject({
   name: z.string().trim().min(1).max(160).optional(),
@@ -52,7 +30,7 @@ router.get(path, async (req, res) => {
 });
 
 router.get(`${path}/:slug`, async (req, res) => {
-  const slug = slugFormat.safeParse(req.params.slug);
+  const slug = organizationSlug.safeParse(req.params.slug);
   if (!slug.success) { res.status(404).json({ error: "Organization not found." }); return; }
   const org = await db.transaction(async (tx) => {
     const [current] = await organizationScope(tx, req.session.staffId!, slug.data).for("share");
@@ -61,14 +39,14 @@ router.get(`${path}/:slug`, async (req, res) => {
     const modules = await tx.select({ module: organizationModulesTable.module }).from(organizationModulesTable)
       .where(and(eq(organizationModulesTable.organizationId, current.id), eq(organizationModulesTable.enabled, true), inArray(organizationModulesTable.module, platformModules)))
       .orderBy(organizationModulesTable.module);
-    return { ...current, canEditSettings: canEdit(current.role), modules: modules.map((row) => row.module) };
+    return { ...current, canEditSettings: canManageOrganization(current.role), modules: modules.map((row) => row.module) };
   });
   if (!org) { res.status(404).json({ error: "Organization not found." }); return; }
   res.json(org);
 });
 
 router.get(`${path}/:slug/modules/:module`, async (req, res) => {
-  const slug = slugFormat.safeParse(req.params.slug);
+  const slug = organizationSlug.safeParse(req.params.slug);
   const module = z.enum(platformModules).safeParse(req.params.module);
   if (!slug.success || !module.success) { res.status(404).json({ error: "Organization or module not found." }); return; }
   const result = await db.transaction(async (tx) => {
@@ -92,14 +70,12 @@ router.get(`${path}/:slug/modules/:module`, async (req, res) => {
 });
 
 router.get(`${path}/:slug/service-catalog`, async (req, res) => {
-  const slug = slugFormat.safeParse(req.params.slug);
+  const slug = organizationSlug.safeParse(req.params.slug);
   if (!slug.success) { res.status(404).json({ error: "Organization not found." }); return; }
   const result = await db.transaction(async (tx) => {
     const [org] = await organizationScope(tx, req.session.staffId!, slug.data).for("share");
     if (!org) return { status: 404 as const };
-    const [salon] = await tx.select({ enabled: organizationModulesTable.enabled }).from(organizationModulesTable)
-      .where(and(eq(organizationModulesTable.organizationId, org.id), eq(organizationModulesTable.module, "salon"))).for("share");
-    if (!salon?.enabled) return { status: 403 as const };
+    if (!await hasSalonModule(tx, org.id)) return { status: 403 as const };
     const services = await tx.select({
       id: organizationServiceCatalogTable.id,
       name: organizationServiceCatalogTable.name,
@@ -121,7 +97,7 @@ router.get(`${path}/:slug/service-catalog`, async (req, res) => {
 });
 
 router.patch(`${path}/:slug/settings`, async (req, res) => {
-  const slug = slugFormat.safeParse(req.params.slug);
+  const slug = organizationSlug.safeParse(req.params.slug);
   const settings = SettingsUpdate.safeParse(req.body);
   if (!slug.success) { res.status(404).json({ error: "Organization not found." }); return; }
   if (!settings.success) { res.status(400).json({ error: "Provide a valid name, time zone or currency." }); return; }
@@ -130,7 +106,7 @@ router.patch(`${path}/:slug/settings`, async (req, res) => {
     const staffId = req.session.staffId!;
     const [org] = await organizationScope(tx, staffId, slug.data).for("update");
     if (!org) return { status: 404 as const };
-    if (!canEdit(org.role)) return { status: 403 as const };
+    if (!canManageOrganization(org.role)) return { status: 403 as const };
     const before = { name: org.name, timeZone: org.timeZone, currency: org.currency };
     const after = { ...before, ...settings.data };
     if (before.name !== after.name || before.timeZone !== after.timeZone || before.currency !== after.currency) {

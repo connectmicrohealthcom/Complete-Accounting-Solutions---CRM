@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
-import { and, eq } from "drizzle-orm";
+import { and, eq, count } from "drizzle-orm";
 import {
   db, pool, staffTable, organizationsTable, organizationMembershipsTable,
   organizationModulesTable, organizationFeaturesTable, organizationSettingsAuditTable,
-  organizationServiceCatalogTable, serviceCategoriesTable, servicesTable,
+  appointmentsTable, organizationBookingsTable, organizationServiceCatalogTable, serviceCategoriesTable, servicesTable,
 } from "@workspace/db";
 import { rehearseServiceCatalogTransfer } from "./stage4-catalog-migration";
 
@@ -131,7 +131,7 @@ async function main() {
   assert.deepEqual(await expectStatus(await request(betaPath + catalog, owner), 200), []);
   assert.deepEqual((await rehearseServiceCatalogTransfer({ ...betaTransfer, mode: "apply" })).imported, [secondService.id]);
 
-  type CatalogRow = { name: string; price: string; duration: number; categoryName: string | null; currency: string; active: boolean };
+  type CatalogRow = { id: number; name: string; price: string; duration: number; categoryName: string | null; currency: string; active: boolean };
   const [alphaService] = await expectStatus<CatalogRow[]>(await request(alphaPath + catalog, owner), 200);
   assert.deepEqual(
     [alphaService.name, alphaService.price, alphaService.duration, alphaService.categoryName, alphaService.currency],
@@ -140,10 +140,85 @@ async function main() {
   const betaServices = await expectStatus<CatalogRow[]>(await request(betaPath + catalog, admin), 200);
   assert.deepEqual(betaServices.map((row) => [row.name, row.price, row.active]), [[secondService.name, "32.60", false]]);
   assert.equal((await db.select().from(organizationServiceCatalogTable)).length, 2);
+  const alphaBookings = `${alphaPath}/bookings`;
+  const betaBookings = `${betaPath}/bookings`;
+  const start = new Date(Date.now() + 48 * 60 * 60_000);
+  start.setUTCSeconds(0, 0);
+  const atMinutes = (minutes: number) => new Date(start.getTime() + minutes * 60_000).toISOString();
+  const query = `?from=${encodeURIComponent(atMinutes(-60))}&to=${encodeURIComponent(atMinutes(120))}`;
+  const [legacyBefore] = await db.select({ total: count() }).from(appointmentsTable);
+  await expectStatus(await request(alphaBookings + query), 401);
+  await expectStatus(await request(alphaBookings + query, admin), 404);
+  await expectStatus(await request(alphaBookings + "?from=2031-01-01T12:00:00&to=2031-01-01T15:00:00", owner), 400);
+  const alphaInput = {
+    serviceId: alphaService.id, staffId: first.id, startsAt: atMinutes(0),
+    customerName: "Alpha test customer", requestKey: randomUUID(),
+  };
+  await expectStatus(await request(alphaBookings, admin, "POST", alphaInput), 404);
+  await expectStatus(await request(alphaBookings, owner, "POST", { ...alphaInput, staffId: second.id }), 409);
+  await expectStatus(await request(alphaBookings, owner, "POST", { ...alphaInput, serviceId: betaServices[0].id }), 409);
+  await expectStatus(await request(betaBookings, admin, "POST", { ...alphaInput, serviceId: betaServices[0].id }), 409);
+  const responses = await Promise.all([request(alphaBookings, owner, "POST", alphaInput), request(alphaBookings, owner, "POST", alphaInput)]);
+  assert.deepEqual(responses.map((response) => response.status).sort(), [200, 201]);
+  type Booking = { id: number; staffId: number; endsAt: string; price: string; status: string; cancelledAt: string | null };
+  const booked = await expectStatus<Booking>(responses.find((response) => response.status === 201)!, 201);
+  const replayed = await expectStatus<Booking>(responses.find((response) => response.status === 200)!, 200);
+  assert.equal(booked.id, replayed.id);
+  assert.equal(booked.endsAt, atMinutes(25));
+  assert.equal(booked.price, "15.25");
+  await expectStatus(await request(alphaBookings, owner, "POST", { ...alphaInput, startsAt: atMinutes(0).replace("Z", "+00:00") }), 200);
+  await expectStatus(await request(alphaBookings, owner, "POST", { ...alphaInput, customerName: "Different test customer" }), 409);
+  await expectStatus(await request(alphaBookings, owner, "POST", { ...alphaInput, startsAt: atMinutes(10), requestKey: randomUUID() }), 409);
+  await expectStatus(await request(alphaBookings, owner, "POST", { ...alphaInput, startsAt: atMinutes(25), requestKey: randomUUID() }), 201);
+
+  const contested = await Promise.all([0, 1].map(() => request(alphaBookings, owner, "POST", {
+    ...alphaInput, startsAt: atMinutes(60), requestKey: randomUUID(),
+  })));
+  assert.deepEqual(contested.map((response) => response.status).sort(), [201, 409]);
+  await expectStatus(await request(`${betaBookings}/${booked.id}/cancel`, admin, "POST"), 404);
+  const cancel = await expectStatus<Booking>(await request(`${alphaBookings}/${booked.id}/cancel`, owner, "POST"), 200);
+  assert.equal(cancel.status, "cancelled");
+  const repeatCancel = await expectStatus<Booking>(await request(`${alphaBookings}/${booked.id}/cancel`, owner, "POST"), 200);
+  assert.equal(repeatCancel.cancelledAt, cancel.cancelledAt);
+  await expectStatus(await request(alphaBookings, owner, "POST", { ...alphaInput, requestKey: randomUUID() }), 201);
+
+  await rehearseServiceCatalogTransfer({ organizationSlug: beta.slug, serviceIds: [thirdService.id], mode: "apply" });
+  const betaCatalog = await expectStatus<CatalogRow[]>(await request(betaPath + catalog, admin), 200);
+  const betaActiveService = betaCatalog.find((service) => service.active)!;
+  const betaInput = { ...alphaInput, serviceId: betaActiveService.id, customerName: "Beta test customer", requestKey: randomUUID() };
+  await expectStatus(await request(betaBookings, owner, "POST", betaInput), 403);
+  const betaBooking = await expectStatus<Booking>(await request(betaBookings, admin, "POST", betaInput), 201);
+  await expectStatus(await request(betaBookings, admin, "POST", { ...betaInput, staffId: second.id, requestKey: randomUUID() }), 201);
+  await expectStatus(await request(`${betaBookings}/${betaBooking.id}/cancel`, owner, "POST"), 403);
+  const assigned = await expectStatus<Booking[]>(await request(betaBookings + query, owner), 200);
+  const managed = await expectStatus<Booking[]>(await request(betaBookings + query, admin), 200);
+  assert.deepEqual(assigned.map((row) => row.id), [betaBooking.id]);
+  assert.equal(managed.length, 2);
+  const alphaRows = await expectStatus<Booking[]>(await request(alphaBookings + query, owner), 200);
+  assert.equal(alphaRows.length, 4);
+  assert.ok(alphaRows.every((row) => row.id !== betaBooking.id));
+  const [legacyAfter] = await db.select({ total: count() }).from(appointmentsTable);
+  assert.equal(legacyAfter.total, legacyBefore.total);
+  const [stored] = await db.select().from(organizationBookingsTable).where(eq(organizationBookingsTable.id, booked.id));
+  for (const [override, constraint] of [
+    [{ serviceId: betaActiveService.id }, "organization_bookings_service_fk"],
+    [{ staffId: second.id }, "organization_bookings_staff_fk"],
+  ] as const) {
+    const { id: _id, ...values } = stored;
+    await assert.rejects(db.insert(organizationBookingsTable).values({
+      ...values, ...override, requestKey: randomUUID(),
+    }), (error: unknown) => error instanceof Error &&
+      (error.cause as { code?: string; constraint?: string } | undefined)?.code === "23503" &&
+      (error.cause as { constraint?: string }).constraint === constraint);
+  }
+  assert.equal((await db.select().from(organizationBookingsTable)).length, 6);
+  console.log("STAGE4_SCOPED_BOOKINGS_PASS");
+
   await db.update(organizationModulesTable).set({ enabled: false }).where(and(
     eq(organizationModulesTable.organizationId, beta.id), eq(organizationModulesTable.module, "salon"),
   ));
   await expectStatus(await request(betaPath + catalog, admin), 403);
+  await expectStatus(await request(betaBookings + query, admin), 403);
   await assert.rejects(rehearseServiceCatalogTransfer({ ...betaTransfer, mode: "apply" }), /module enabled/);
   const legacy = await expectStatus<Array<{ id: number; name: string }>>(await request("/api/services", owner), 200);
   assert.equal(legacy.find((row) => row.id === firstService.id)?.name, firstService.name);
@@ -155,6 +230,7 @@ async function main() {
   await expectStatus(await request(alphaPath, owner), 404);
   await expectStatus(await request(`${alphaPath}/modules/salon`, owner), 404);
   await expectStatus(await request(alphaPath + catalog, owner), 404);
+  await expectStatus(await request(alphaBookings + query, owner), 404);
   await expectStatus(await request(betaPath, owner), 200);
   console.log("STAGE4_PLATFORM_SMOKE_PASS");
 }
