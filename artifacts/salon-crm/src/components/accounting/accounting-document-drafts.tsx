@@ -36,13 +36,14 @@ const labels = { customer_invoice: "Customer invoice", supplier_bill: "Supplier 
 const blankLine = { description: "", amount: "" };
 
 export function AccountingDocumentDrafts({
-  request, accounts, canPost, canCredit, canReverse, canManageVat, onLedgerChange,
+  request, accounts, canPost, canCredit, canReverse, canWriteOff, canManageVat, onLedgerChange,
 }: {
   request: <T>(url: string, options?: RequestInit) => Promise<T>;
   accounts: Account[];
   canPost: boolean;
   canCredit: boolean;
   canReverse: boolean;
+  canWriteOff: boolean;
   canManageVat: boolean;
   onLedgerChange: () => Promise<void>;
 }) {
@@ -201,7 +202,7 @@ export function AccountingDocumentDrafts({
             <Button type="button" variant="outline" disabled={save.isPending || post.isPending} onClick={() => { save.reset(); load(draft); }}>Edit draft #{draft.id}</Button>
             {canPost && <Button type="button" variant="outline" disabled={save.isPending || post.isPending} onClick={() => { post.reset(); setPosting(draft); }}>Review posting</Button>}
           </div>}
-          {draft.journalEntryId && <DocumentCredits id={draft.id} date={draft.documentDate} canPost={canCredit} canReverse={canReverse} request={request} onLedgerChange={onLedgerChange} />}
+          {draft.journalEntryId && <DocumentCredits id={draft.id} date={draft.documentDate} canPost={canCredit} canReverse={canReverse} canWriteOff={canWriteOff && draft.kind === "customer_invoice"} accounts={accounts} request={request} onLedgerChange={onLedgerChange} />}
           {posting?.id === draft.id && <form className="w-full space-y-3 border-t pt-3" onSubmit={(event) => {
             event.preventDefault();
             post.mutate({ draft, ledgerAccountId: Number(new FormData(event.currentTarget).get("ledgerAccountId")) });

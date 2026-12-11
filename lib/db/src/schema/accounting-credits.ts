@@ -9,6 +9,7 @@ export const accountingCreditsTable = casPrivateSchema.table("accounting_credits
   documentId: integer("document_id").notNull().references(() => accountingDocumentDraftsTable.id),
   sourceLineId: integer("source_line_id").notNull().references(() => journalLinesTable.id),
   journalEntryId: integer("journal_entry_id").notNull().unique().references(() => journalEntriesTable.id),
+  purpose: text("purpose", { enum: ["credit", "write_off"] }).notNull().default("credit"),
   amount: numeric("amount", { precision: 18, scale: 2 }).notNull(),
   vat: numeric("vat", { precision: 18, scale: 2 }).notNull(),
   reason: text("reason").notNull(),

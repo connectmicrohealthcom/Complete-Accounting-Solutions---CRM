@@ -1,5 +1,10 @@
 # Change Log
 
+## 10 December 2026 — Bad-debt write-offs and further accounting permissions
+
+- Approved write-offs reduce unpaid customer balances and record the expense in a selected bad-debt account. The entry leaves VAT as originally posted. A reversal restores the customer balance.
+- Administrators can delegate or revoke period closing, bank actions and manual journal access. Existing manager access remains the default until an administrator changes a grant.
+
 ## 10 December 2026 — Internal stock movements
 
 - Record deliveries, service use, returns, damage, shortages and counts with dates and references. Review the quantity before and after each change.

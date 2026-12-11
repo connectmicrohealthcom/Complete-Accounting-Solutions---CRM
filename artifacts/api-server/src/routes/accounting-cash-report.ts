@@ -84,6 +84,7 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
         0::numeric, event.direction * credit.amount, event.direction * (credit.amount - credit.vat)
       FROM cas_private.accounting_credits credit
       JOIN journal_events event ON event.original_id = credit.journal_entry_id
+      WHERE credit.purpose = 'credit'
     ),
     document_totals AS (
       SELECT document.*, event.event_id, event.entry_date,

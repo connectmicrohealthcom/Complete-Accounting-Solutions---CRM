@@ -13,6 +13,13 @@ const settings = [
   ["manage_staff_payables", "Record and settle staff payables"],
   ["manage_prepaid_balances", "Post prepaid balances and changes"],
   ["manage_internal_stock", "Record and view internal stock movements"],
+  ["write_off_receivables", "Write off customer balances"],
+  ["close_periods", "Close accounting periods"],
+  ["manage_bank_matches", "Confirm or remove bank matches"],
+  ["manage_bank_accounts", "Set up bank accounts"],
+  ["record_bank_transactions", "Record bank transactions"],
+  ["post_manual_journals", "Post manual journals"],
+  ["reverse_manual_journals", "Reverse manual journals"],
 ] as const;
 type Capability = (typeof settings)[number][0];
 

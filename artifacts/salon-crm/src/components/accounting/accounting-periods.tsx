@@ -20,10 +20,11 @@ type Period = {
 const periodsKey = ["accounting", "periods"] as const;
 
 export function AccountingPeriods({
-  request, canReopen,
+  request, canReopen, canClose,
 }: {
   request: <T>(path: string, options?: RequestInit) => Promise<T>;
   canReopen: boolean;
+  canClose: boolean;
 }) {
   const queryClient = useQueryClient();
   const [closing, setClosing] = useState<Period | null>(null);
@@ -141,7 +142,7 @@ export function AccountingPeriods({
                 </AlertDialogContent>
               </AlertDialog>}
             </div>
-          ) : (
+          ) : canClose ? (
             <AlertDialog
               open={closing?.id === period.id}
               onOpenChange={(open) => {
@@ -169,7 +170,7 @@ export function AccountingPeriods({
                 </AlertDialogFooter>
               </AlertDialogContent>
             </AlertDialog>
-          )}
+          ) : <span className="text-sm font-medium">Open</span>}
         </div>
       ))}
     </section>

@@ -177,6 +177,16 @@ async function main(){
  assert.equal(credit.amount, "40.00");
  const afterCredit = await request<typeof balancesBeforeCredit>(paymentRoute);
  assert.equal(afterCredit.balances.find((balance) => balance.id === source.id)?.remaining, "35.00");
+ const debt = await post(creditRoute, {
+   ...creditBody, amount: "10.00", expenseAccountId: expenseAccount.id, purpose: "write_off", requestKey: randomUUID(),
+ });
+ await expectStatus(debt, 201, "Write off part of an unpaid balance");
+ const badDebt = await debt.json() as { journalEntryId: number; vat: string };
+ assert.equal(badDebt.vat, "0.00");
+ const afterWriteOff = await request<typeof balancesBeforeCredit>(paymentRoute);
+ assert.equal(afterWriteOff.balances.find((item) => item.id === source.id)?.remaining, "25.00");
+ await expectStatus(await post(`/api/accounting/journals/${credit.journalEntryId}/reverse`), 409, "Reverse newer balance adjustments first");
+ await expectStatus(await post(`/api/accounting/journals/${badDebt.journalEntryId}/reverse`), 201, "Reverse the bad debt expense");
  const cashAfterCredit = await request<{ totalRevenue: number }>(cashReport);
  assert.equal(cashAfterCredit.totalRevenue, afterApproval.totalRevenue);
  const refundRoute = `${paymentRoute}/${payId}/refunds`;
@@ -674,6 +684,16 @@ async function main(){
  }), 201, "Record a zero physical count");
  const zeroStock = await request<typeof stockHistory>(stockPath);
  assert.equal(zeroStock.product.stockQuantity, 0);
+
+ const legacyAccess = await managerRequest("/api/accounting/access");
+ await expectStatus(legacyAccess, 200, "List existing manager permissions");
+ const existingManagerAccess = await legacyAccess.json() as { capabilities: string[] };
+ assert.ok(existingManagerAccess.capabilities.includes("close_periods"));
+ await request(permissionRoute, { method: "PUT", body: JSON.stringify({ capability: "close_periods", allowed: false }) });
+ await expectStatus(await managerRequest(closePath, { method: "POST" }), 403, "Administrator can revoke period closing");
+ await request(permissionRoute, { method: "PUT", body: JSON.stringify({ capability: "close_periods", allowed: true }) });
+ const restoredManagerAccess = await managerRequest("/api/accounting/access");
+ assert.ok((await restoredManagerAccess.json() as { capabilities: string[] }).capabilities.includes("close_periods"));
 
  await request("/api/auth/logout",{method:"POST"});
  console.log("STAGE3_SMOKE_PASS");

@@ -128,7 +128,7 @@ router.get("/accounting/journals", async (req,res) => {
   res.json(result);
 });
 
-router.post("/accounting/journals", async (req,res) => {
+router.post("/accounting/journals", requireAccountingAccess("post_manual_journals"), async (req,res) => {
   const { entryDate, description, lines, source="manual" }=req.body;
   try{
     const date=validateDate(entryDate);
@@ -193,6 +193,9 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       const [original]=await tx.select().from(journalEntriesTable).where(eq(journalEntriesTable.id,id)).for("update");
       if(!original || original.status!=="posted") throw new Error("JOURNAL_NOT_POSTED");
       const actor = req.session.staffId!;
+      if (original.referenceType === null && !await hasAccountingAccess(tx, req, "reverse_manual_journals")) {
+        throw new PaymentError("You do not have manual journal reversal permission.", 403);
+      }
       const [settlement] = await tx.select({ id: accountingCardSettlementLinesTable.journalEntryId })
         .from(accountingCardSettlementLinesTable)
         .innerJoin(journalLinesTable, eq(journalLinesTable.id, accountingCardSettlementLinesTable.receiptLineId))
@@ -440,7 +443,7 @@ router.get("/accounting/periods", async (_req, res) => {
   res.json(await db.select().from(accountingPeriodsTable).orderBy(desc(accountingPeriodsTable.startDate)));
 });
 
-router.post("/accounting/periods/:id/close", async (req, res) => {
+router.post("/accounting/periods/:id/close", requireAccountingAccess("close_periods"), async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id < 1 || id > 2147483647) {
     res.status(400).json({ error: "Invalid accounting period." });
@@ -506,7 +509,7 @@ function bankId(value: unknown) {
   return Number.isInteger(id) && id > 0 && id <= 2147483647 ? id : null;
 }
 
-router.post("/accounting/bank-accounts", async (req, res) => {
+router.post("/accounting/bank-accounts", requireAccountingAccess("manage_bank_accounts"), async (req, res) => {
   const { name, accountId: rawId, currency = "AED" } = req.body ?? {};
   const accountId = bankId(rawId);
   if (!accountId || typeof name !== "string" || !name.trim() || name.trim().length > 100 || currency !== "AED") {
@@ -532,7 +535,7 @@ router.get("/accounting/bank-accounts", async (_req, res) => {
   res.json(await db.select().from(bankAccountsTable).orderBy(bankAccountsTable.name));
 });
 
-router.post("/accounting/bank-transactions", async (req, res) => {
+router.post("/accounting/bank-transactions", requireAccountingAccess("record_bank_transactions"), async (req, res) => {
   const { bankAccountId: rawId, transactionDate, description, amount: rawAmount, direction = "deposit", reference } = req.body ?? {};
   const bankAccountId = bankId(rawId);
   const deposit = parseLedgerAmount(rawAmount);
@@ -596,7 +599,7 @@ router.get("/accounting/bank-transactions/:id/matches", async (req, res) => {
   res.json(result.rows);
 });
 
-router.post("/accounting/bank-transactions/:id/reconcile", async (req, res) => {
+router.post("/accounting/bank-transactions/:id/reconcile", requireAccountingAccess("manage_bank_matches"), async (req, res) => {
   const id = bankId(req.params.id);
   const lineId = bankId(req.body?.journalLineId);
   if (!id || !lineId) { res.status(400).json({ error: "Choose a bank transaction and a journal line." }); return; }
@@ -637,7 +640,7 @@ router.post("/accounting/bank-transactions/:id/reconcile", async (req, res) => {
   res.status(result.code).json(result.body);
 });
 
-router.post("/accounting/bank-transactions/:id/unmatch", async (req, res) => {
+router.post("/accounting/bank-transactions/:id/unmatch", requireAccountingAccess("manage_bank_matches"), async (req, res) => {
   const id = bankId(req.params.id);
   if (!id) { res.status(400).json({ error: "Invalid bank transaction." }); return; }
   const row = await db.transaction(async (tx) => {

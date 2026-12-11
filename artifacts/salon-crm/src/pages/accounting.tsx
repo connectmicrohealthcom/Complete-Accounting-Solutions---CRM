@@ -51,11 +51,11 @@ export default function Accounting(){
   {tab==="accounts"&&<div className="rounded-xl border overflow-auto"><table className="w-full text-sm"><thead><tr className="border-b text-left"><th className="p-3">Code</th><th className="p-3">Name</th><th className="p-3">Type</th><th className="p-3">Status</th></tr></thead><tbody>{accounts.map(a=><tr key={a.id} className="border-b"><td className="p-3 font-mono">{a.code}</td><td className="p-3">{a.name}</td><td className="p-3 capitalize">{a.type}</td><td className="p-3">{a.isActive?"Active":"Inactive"}</td></tr>)}</tbody></table></div>}
   {tab==="opening balances" && <OpeningBalancePreview request={get} canPost={can("opening_balances")} onLedgerChange={load} />}
   {tab==="documents" && <AccountingDocumentDrafts request={get} accounts={accounts} onLedgerChange={load}
-    canPost={can("post_documents")} canCredit={can("post_credits")} canReverse={can("reverse_documents")} canManageVat={can("manage_vat")} />}
-  {tab==="banking" && <BankReconciliation request={get} accounts={accounts} canSettle={can("settle_card_payouts")} onLedgerChange={load} />}
+    canPost={can("post_documents")} canCredit={can("post_credits")} canReverse={can("reverse_documents")} canWriteOff={can("write_off_receivables")} canManageVat={can("manage_vat")} />}
+  {tab==="banking" && <BankReconciliation request={get} accounts={accounts} canSettle={can("settle_card_payouts")} canMatch={can("manage_bank_matches")} canSetUp={can("manage_bank_accounts")} canRecord={can("record_bank_transactions")} onLedgerChange={load} />}
   {tab==="payments" && <AccountingPayments request={get} onLedgerChange={load} />}
   {tab==="statements" && <FinancialStatements request={get} />}
-  {tab==="periods" && <AccountingPeriods request={get} canReopen={can("reopen_periods")} />}
+  {tab==="periods" && <AccountingPeriods request={get} canReopen={can("reopen_periods")} canClose={can("close_periods")} />}
   {tab==="audit trail" && can("view_audit") && <AccountingAuditHistory request={get} />}
   {tab==="access" && access?.canManage && <AccountingAccessSettings request={get} />}
   {tab==="staff payables" && can("manage_staff_payables") && <StaffPayables request={get} onLedgerChange={load} />}
@@ -66,14 +66,14 @@ export default function Accounting(){
       <h2 className="font-medium">{ledgerAccount.code} · {ledgerAccount.name} journal activity</h2>
       <button type="button" className="text-sm underline underline-offset-2" onClick={() => setLedgerAccount(null)}>Show all journals</button>
     </div>}
-    <ManualJournalDialog accounts={accounts} onPost={async (journal) => {
+    {can("post_manual_journals") && <ManualJournalDialog accounts={accounts} onPost={async (journal) => {
       await get("/api/accounting/journals", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(journal),
       });
       await load();
-    }} />
+    }} />}
    </div>
    {ledgerAccount && visibleJournals.length === 0 && <p className="text-sm text-muted-foreground">No posted journal activity for this account.</p>}
    {visibleJournals.map(j=><div key={j.entry.id} className="rounded-xl border p-4"><div className="flex flex-wrap justify-between gap-2"><div><span className="font-medium">#{j.entry.id} · {j.entry.description}</span><p className="text-sm text-muted-foreground">{j.entry.entryDate} · {j.entry.source}{j.entry.referenceType && j.entry.referenceId != null && ` · ${j.entry.referenceType} #${j.entry.referenceId}`}</p></div><span className="text-sm capitalize">{j.entry.status}</span></div><div className="mt-3 overflow-auto"><table className="w-full text-sm"><thead><tr className="text-left text-muted-foreground"><th scope="col">Account</th><th scope="col" className="text-right">Debit</th><th scope="col" className="text-right">Credit</th></tr></thead><tbody>{j.lines.map((l,i)=><tr key={i} className="border-t"><td className="py-2">{accounts.find(a=>a.id===l.accountId)?.code} · {accounts.find(a=>a.id===l.accountId)?.name}</td><td className="py-2 text-right">AED {Number(l.debit).toFixed(2)}</td><td className="py-2 text-right">AED {Number(l.credit).toFixed(2)}</td></tr>)}</tbody></table></div></div>)}</div>}
