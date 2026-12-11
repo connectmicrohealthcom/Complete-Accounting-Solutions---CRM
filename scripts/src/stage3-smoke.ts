@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
 import pg from "pg";
-import { db, pool as expiryPool, staffTable, workingHoursTable } from "@workspace/db";
+import { eq } from "drizzle-orm";
+import { clientsTable, db, pool as expiryPool, staffTable, workingHoursTable } from "@workspace/db";
 import { runSalonPrepaidExpiry } from "../../artifacts/api-server/src/services/accounting-prepaid-movements";
 import { smokeAccountingPayments } from "./stage3-payments-smoke";
 
@@ -972,6 +973,119 @@ async function main(){
    invoiceId: bookingInvoice.id, date: auditDate, amount: "75.00", requestKey: randomUUID(), confirmed: true,
  }), 201, "Apply part of the approved booking deposit to the customer's invoice");
  assert.equal((await request<PostedBookingDeposit>(prepaidRoute)).balances.find((row) => row.id === bookingDeposit.id)?.remaining, "25.00");
+
+ const walletClient = await request<{ id: number }>("/api/clients", {
+   method: "POST", body: JSON.stringify({ name: "Sandbox wallet checkout customer", phone: "0500000037" }),
+ });
+ await db.update(clientsTable).set({ walletBalance: "10.00" }).where(eq(clientsTable.id, walletClient.id));
+ async function buyWalletGift(purchaseAmount: number, creditAmount: number) {
+   const type = await request<{ id: number }>("/api/gift-card-types", {
+     method: "POST", body: JSON.stringify({ name: `Wallet checkout fixture AED ${creditAmount}`, purchaseAmount, creditAmount }),
+   });
+   return request<{ id: number }>("/api/gift-cards", {
+     method: "POST", body: JSON.stringify({ clientId: walletClient.id, typeId: type.id, paymentMethod: "cash" }),
+   });
+ }
+ const giftA = await buyWalletGift(40, 60);
+ const giftB = await buyWalletGift(30, 40);
+ const walletCheckoutStock = await request<{ id: number }>("/api/products", {
+   method: "POST", body: JSON.stringify({ name: "Sandbox checkout item", price: 5, stockQuantity: 3, lowStockThreshold: 0 }),
+ });
+ const checkoutStockPath = `/api/products/${walletCheckoutStock.id}/internal-stock`;
+ const checkoutWalletPath = `/api/clients/${walletClient.id}/wallet`;
+ const checkoutRows = `${prepaidRoute}/wallet-checkouts`;
+ const walletCashReport = `/api/accounting/cash-profit-loss?from=${auditDate}&to=${auditDate}`;
+ const getWallet = () => request<{ balance: number; transactions: Array<{ referenceType: string; amount: number }> }>(checkoutWalletPath);
+ const getStock = () => request<{ product: { stockQuantity: number }; movements: Array<{ reason: string }> }>(checkoutStockPath);
+ const currentGifts = () => request<Array<{ id: number; remainingBalance: number }>>("/api/gift-cards");
+ const startingBalance = await request<{ netProfit: number }>("/api/accounting/profit-loss");
+ const startingCash = await request<{ totalRevenue: number }>(walletCashReport);
+ const startingSales = await request<{ totalRevenue: number; totalTransactions: number }>("/api/sales/summary");
+ const checkoutInput = {
+   clientId: walletClient.id, staffId: login.user.id, paymentMethod: "wallet",
+   items: [
+     { type: "service", referenceId: automationService.id, name: "Wallet service", unitPrice: 100, quantity: 1 },
+     { type: "product", referenceId: walletCheckoutStock.id, name: "Wallet item", unitPrice: 5, quantity: 1 },
+   ],
+ };
+ async function makeCheckout(discount: number) {
+   const sale = await request<{ id: number; total: number }>("/api/sales", {
+     method: "POST", body: JSON.stringify({ ...checkoutInput, discount }),
+   });
+   const rows = await request<Array<{ saleId: number; journalId: number; voidedAt: string | null }>>(checkoutRows);
+   const row = rows.find((entry) => entry.saleId === sale.id)!;
+   assert.equal(row.voidedAt, null);
+   return { ...sale, journalId: row.journalId, url: `/api/accounting/journals/${row.journalId}/reverse` };
+ }
+ assert.equal((await getWallet()).balance, 110);
+ assert.equal((await getStock()).product.stockQuantity, 3);
+ const walletSale = await makeCheckout(20);
+ assert.equal(walletSale.total, 85);
+ assert.equal((await getWallet()).balance, 25);
+ assert.equal((await getStock()).product.stockQuantity, 2);
+ const spentGifts = await currentGifts();
+ assert.equal(spentGifts.find((gift) => gift.id === giftA.id)?.remainingBalance, 0);
+ assert.equal(spentGifts.find((gift) => gift.id === giftB.id)?.remainingBalance, 15);
+ await expectStatus(await managerRequest(walletSale.url, { method: "POST" }), 403, "Require prepaid permission to reverse wallet checkout");
+
+ await expectStatus(await post(`${checkoutWalletPath}/redeem`, {
+   amount: 5, description: "Newer gift use", referenceType: "gift_card", referenceId: giftB.id,
+ }), 200, "Record a newer use from one of the checkout cards");
+ await expectStatus(await post(walletSale.url), 409, "Protect newer gift-card use and roll back the whole attempted checkout reversal");
+ assert.equal((await getWallet()).balance, 20);
+ assert.equal((await currentGifts()).find((gift) => gift.id === giftA.id)?.remainingBalance, 0);
+ assert.equal((await getStock()).product.stockQuantity, 2);
+ const checkoutBalances = await request<typeof balancesAfterPurchase>(prepaidRoute);
+ const giftBBalance = checkoutBalances.balances.find((row) => row.reference === `SALON-GIFT_CARD-${giftB.id}`)!;
+ const [newerUse] = await request<typeof packageMovements>(`${prepaidRoute}/${giftBBalance.id}/movements`);
+ await expectStatus(await post(`/api/accounting/journals/${newerUse.journalEntryId}/reverse`), 201, "Reverse the newer gift-card use first");
+
+ const walletAttempts = await Promise.all([post(walletSale.url), post(walletSale.url)]);
+ assert.deepEqual(walletAttempts.map((response) => response.status).sort(), [201, 409]);
+ const accepted = walletAttempts.find((response) => response.ok)!;
+ const walletReversal = await accepted.json() as { id: number; reversalOfId: number };
+ assert.equal(walletReversal.reversalOfId, walletSale.journalId);
+ await expectStatus(await post(`/api/accounting/journals/${walletReversal.id}/reverse`), 409, "Protect the checkout reversal journal itself");
+ assert.equal((await getWallet()).balance, 110);
+ assert.equal((await getWallet()).transactions.filter((row) => row.referenceType === "wallet_reversal" && row.amount === 85).length, 1);
+ const restoredGifts = await currentGifts();
+ assert.equal(restoredGifts.find((gift) => gift.id === giftA.id)?.remainingBalance, 60);
+ assert.equal(restoredGifts.find((gift) => gift.id === giftB.id)?.remainingBalance, 40);
+ const restoredStock = await getStock();
+ assert.equal(restoredStock.product.stockQuantity, 3);
+ assert.equal(restoredStock.movements.filter((row) => row.reason === "return_to_stock").length, 1);
+ assert.ok((await request<{ voidedAt: string | null }>(`/api/sales/${walletSale.id}`)).voidedAt);
+
+ const mixedSale = await makeCheckout(0);
+ assert.equal(mixedSale.total, 105);
+ assert.equal((await getWallet()).balance, 5);
+ const walletPeriod = auditDate === today ? period : await request<{ id: number }>("/api/accounting/periods", {
+   method: "POST", body: JSON.stringify({ name: "Wallet checkout period", startDate: auditDate, endDate: auditDate }),
+ });
+ await expectStatus(await post(`/api/accounting/periods/${walletPeriod.id}/close`), 200, "Close the wallet reversal date");
+ await expectStatus(await post(mixedSale.url), 409, "Reject a wallet checkout reversal in a closed period");
+ assert.equal((await getWallet()).balance, 5);
+ assert.equal((await getStock()).product.stockQuantity, 2);
+ assert.equal((await currentGifts()).find((gift) => gift.id === giftA.id)?.remainingBalance, 0);
+ assert.equal((await request<{ voidedAt: string | null }>(`/api/sales/${mixedSale.id}`)).voidedAt, null);
+ await expectStatus(await post(`/api/accounting/periods/${walletPeriod.id}/reopen`, {
+   reason: "Finish the isolated wallet checkout rehearsal",
+ }), 200, "Reopen the wallet reversal date");
+ await expectStatus(await post(mixedSale.url), 201, "Restore both gift-card credit and ordinary wallet credit on the same checkout");
+ assert.equal((await getWallet()).balance, 110);
+ const restoredBalances = await request<typeof balancesAfterPurchase>(prepaidRoute);
+ assert.equal(restoredBalances.balances.find((row) => row.reference === `SALON-GIFT_CARD-${giftA.id}`)?.remaining, "40.00");
+ assert.equal(restoredBalances.balances.find((row) => row.id === giftBBalance.id)?.remaining, "30.00");
+ assert.deepEqual(await request<typeof startingSales>("/api/sales/summary"), startingSales);
+ const walletSales = await request<{ sales: unknown[] }>(`/api/finance/sales-log?clientId=${walletClient.id}`);
+ assert.deepEqual(walletSales.sales, []);
+ assert.equal(Math.round((await request<typeof startingBalance>("/api/accounting/profit-loss")).netProfit * 100), Math.round(startingBalance.netProfit * 100));
+ assert.equal(Math.round((await request<typeof startingCash>(walletCashReport)).totalRevenue * 100), Math.round(startingCash.totalRevenue * 100));
+ const finalTrial = await request<{ totalDebit: number; totalCredit: number }>("/api/accounting/trial-balance");
+ assert.equal(Math.round(finalTrial.totalDebit * 100), Math.round(finalTrial.totalCredit * 100));
+ console.log("STAGE3_WALLET_CHECKOUT_REVERSAL_PASS", JSON.stringify({
+   walletBefore: 110, walletAfterMixedCheckout: 5, walletRestored: 110, trialBalanceDebits: finalTrial.totalDebit, trialBalanceCredits: finalTrial.totalCredit,
+ }));
 
  await request("/api/auth/logout",{method:"POST"});
  console.log("STAGE3_SMOKE_PASS");

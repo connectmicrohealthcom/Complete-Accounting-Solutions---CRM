@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { eq, and, gte, lte } from "drizzle-orm";
+import { eq, and, gte, lte, isNull } from "drizzle-orm";
 import {
   db, staffTable, workingHoursTable, appointmentsTable, salesTable, saleItemsTable,
   accountingStaffPayoutsTable, journalEntriesTable, tipsTable, attendanceLogsTable, staffWageSettingsTable, wagePaymentsTable, commissionSlabsTable,
@@ -325,7 +325,7 @@ router.get("/staff/:id/financial-summary", async (req, res): Promise<void> => {
     return c;
   };
 
-  const salesCond = [eq(salesTable.staffId, staffId), ...buildTsConditions(salesTable.createdAt)];
+  const salesCond = [isNull(salesTable.voidedAt), eq(salesTable.staffId, staffId), ...buildTsConditions(salesTable.createdAt)];
   const salesRows = await db.select().from(salesTable).where(and(...salesCond));
   const totalSales = salesRows.reduce((s, r) => s + Number(r.total), 0);
 

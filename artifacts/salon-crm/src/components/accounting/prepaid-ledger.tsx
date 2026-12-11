@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 type Account = { id: number; code: string; name: string };
 type Balance = { id: number; kind: keyof typeof kinds; customerName: string; counterpartyId: number | null; reference: string; date: string; remaining: string; originalAmount: string; expiryDate: string | null; journalEntryId: number };
 type BookingPayment = { id: number; reference: string; date: string; customerName: string; amount: string };
+type WalletCheckout = { saleId: number; journalId: number; date: string; customerName: string; amount: string; voidedAt: string | null };
 type Invoice = { id: number; heading: string; date: string; available: string };
 type Movement = { id: number; movement: string; amount: string; date: string; journalEntryId: number; status: string };
 const kinds = { deposit: "Booking deposit", gift_card: "Gift card", wallet: "Wallet credit", package: "Package", membership: "Membership" };
@@ -32,6 +33,10 @@ export function PrepaidLedger({ request, accounts, onLedgerChange }: {
   const bookingPayments = useQuery({
     queryKey: [...key, "booking-payments"],
     queryFn: () => request<BookingPayment[] | null>(`${route}/booking-payments`),
+  });
+  const walletCheckouts = useQuery({
+    queryKey: [...key, "wallet-checkouts"],
+    queryFn: () => request<WalletCheckout[] | null>(`${route}/wallet-checkouts`),
   });
   const booking = bookingPayments.data?.find((row) => row.id === bookingId);
   const balance = data.data?.balances.find((item) => item.id === selected);
@@ -128,6 +133,14 @@ export function PrepaidLedger({ request, accounts, onLedgerChange }: {
       </form>}
       {approveBooking.error && <p role="alert" className="text-sm text-destructive">{approveBooking.error.message}</p>}
       {approveBooking.isSuccess && <p role="status" className="text-sm">Booking deposit approved.</p>}
+    </section>}
+    {walletCheckouts.error && <p role="alert" className="text-sm text-destructive">{walletCheckouts.error.message}</p>}
+    {!!walletCheckouts.data?.length && <section className="space-y-2 rounded-xl border p-4">
+      <h2 className="font-medium">Recent wallet checkouts</h2>
+      {walletCheckouts.data.map((row) => <div key={row.saleId} className="flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-sm">
+        <p>Sale #{row.saleId} · {row.customerName} · AED {row.amount} · {row.date}{row.voidedAt && " · Reversed"}</p>
+        {!row.voidedAt && reverseControl(row.journalId)}
+      </div>)}
     </section>}
     <form key={`open-${formKey}`} className="space-y-3 rounded-xl border p-4" onSubmit={(event) => submit(event, "open")}>
       <h2 className="font-medium">Record prepaid money received</h2>

@@ -48,7 +48,7 @@ router.get("/finance/sales-log", async (req, res): Promise<void> => {
     FROM sales s
     LEFT JOIN clients c ON c.id = s.client_id
     LEFT JOIN staff st ON st.id = s.staff_id
-    WHERE 1=1
+    WHERE s.voided_at IS NULL
       ${from ? sql`AND s.created_at >= ${from}::date` : sql``}
       ${to ? sql`AND s.created_at < (${to}::date + interval '1 day')` : sql``}
       ${paymentMethod ? sql`AND s.payment_method = ${paymentMethod}` : sql``}
@@ -60,7 +60,7 @@ router.get("/finance/sales-log", async (req, res): Promise<void> => {
 
   const countResult = await db.execute(sql`
     SELECT count(*) as total FROM sales s
-    WHERE 1=1
+    WHERE s.voided_at IS NULL
       ${from ? sql`AND s.created_at >= ${from}::date` : sql``}
       ${to ? sql`AND s.created_at < (${to}::date + interval '1 day')` : sql``}
       ${paymentMethod ? sql`AND s.payment_method = ${paymentMethod}` : sql``}
@@ -91,7 +91,7 @@ router.get("/finance/payment-breakdown", async (req, res): Promise<void> => {
       sum(total) as total_amount,
       avg(total) as avg_amount
     FROM sales
-    WHERE 1=1
+    WHERE voided_at IS NULL
       ${from ? sql`AND created_at >= ${from}::date` : sql``}
       ${to ? sql`AND created_at < (${to}::date + interval '1 day')` : sql``}
     GROUP BY payment_method
@@ -122,7 +122,7 @@ router.get("/finance/client-payments/:clientId", async (req, res): Promise<void>
        FROM sale_items si WHERE si.sale_id = s.id) as items
     FROM sales s
     LEFT JOIN staff st ON st.id = s.staff_id
-    WHERE s.client_id = ${clientId}
+    WHERE s.client_id = ${clientId} AND s.voided_at IS NULL
     ORDER BY s.created_at DESC
   `);
   res.json(rows.rows.map((r: any) => ({
@@ -143,7 +143,7 @@ router.get("/finance/reports/pnl", async (req, res): Promise<void> => {
     db.execute(sql`
       SELECT sum(total) as total_revenue, count(*) as sale_count
       FROM sales
-      WHERE 1=1
+      WHERE voided_at IS NULL
         ${from ? sql`AND created_at >= ${from}::date` : sql``}
         ${to ? sql`AND created_at < (${to}::date + interval '1 day')` : sql``}
     `),
@@ -167,7 +167,7 @@ router.get("/finance/reports/pnl", async (req, res): Promise<void> => {
       JOIN services sv ON sv.id = si.reference_id AND si.type = 'service'
       JOIN service_categories sc ON sc.id = sv.category_id
       JOIN sales s ON s.id = si.sale_id
-      WHERE 1=1
+      WHERE s.voided_at IS NULL
         ${from ? sql`AND s.created_at >= ${from}::date` : sql``}
         ${to ? sql`AND s.created_at < (${to}::date + interval '1 day')` : sql``}
       GROUP BY sc.name
@@ -214,7 +214,7 @@ router.get("/finance/reports/trial-balance", async (req, res): Promise<void> => 
         sum(total) as amount,
         created_at::date as entry_date
       FROM sales
-      WHERE 1=1
+      WHERE voided_at IS NULL
         ${from ? sql`AND created_at >= ${from}::date` : sql``}
         ${to ? sql`AND created_at < (${to}::date + interval '1 day')` : sql``}
       GROUP BY payment_method, created_at::date
@@ -263,7 +263,7 @@ router.get("/finance/reports/balance-sheet", async (req, res): Promise<void> => 
   const [cashRows, walletRows, giftCardRows, totalExpenses] = await Promise.all([
     db.execute(sql`
       SELECT sum(total) as cash_sales FROM sales
-      WHERE payment_method = 'cash'
+      WHERE payment_method = 'cash' AND voided_at IS NULL
       ${to ? sql`AND created_at < (${to}::date + interval '1 day')` : sql``}
     `),
     db.execute(sql`SELECT sum(wallet_balance) as total FROM clients WHERE wallet_balance > 0`),
@@ -282,7 +282,8 @@ router.get("/finance/reports/balance-sheet", async (req, res): Promise<void> => 
   const [totalRevRows] = await Promise.all([
     db.execute(sql`
       SELECT sum(total) as total FROM sales
-      ${to ? sql`WHERE created_at < (${to}::date + interval '1 day')` : sql``}
+      WHERE voided_at IS NULL
+      ${to ? sql`AND created_at < (${to}::date + interval '1 day')` : sql``}
     `),
   ]);
   const totalRevenue = Number((totalRevRows.rows[0] as any)?.total ?? 0);

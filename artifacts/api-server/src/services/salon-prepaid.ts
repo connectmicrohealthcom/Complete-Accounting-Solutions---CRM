@@ -1,7 +1,7 @@
 import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import {
   accountingPrepaidBalancesTable as balances, accountingPrepaidMovementsTable as movements, accountsTable,
-  db, clientsTable, giftCardsTable, walletTransactionsTable, clientPackagesTable, clientPackageUsageTable, clientMembershipsTable, clientMembershipUsageTable, journalEntriesTable as journals, journalLinesTable as lines,
+  db, type CheckoutGiftDebit, clientsTable, giftCardsTable, walletTransactionsTable, clientPackagesTable, clientPackageUsageTable, clientMembershipsTable, clientMembershipUsageTable, journalEntriesTable as journals, journalLinesTable as lines,
 } from "@workspace/db";
 import { assertOpenPeriod, audit, CLOSED_PERIOD_MESSAGE, ensureDefaultAccounts, parseLedgerAmount, type AccountingTransaction } from "./accounting";
 import { PaymentError } from "./accounting-payments";
@@ -140,17 +140,21 @@ export async function restoreSalonServiceUse(tx: AccountingTransaction, journal:
   await audit(tx, "reverse", isPackage ? "salon_package_use" : "salon_membership_use", latest.id, latest, { journalId: journal.id }, actor);
 }
 
-export type WalletAllocation = { legacy: bigint; entries: Array<{ item: Item; amount: bigint }> };
+export type WalletAllocation = {
+  legacy: bigint;
+  entries: Array<{ item: Item; amount: bigint }>;
+  giftDebits: CheckoutGiftDebit[];
+};
 
 export async function allocateGiftWallet(tx: AccountingTransaction, clientId: number, wallet: bigint, spend: bigint, cardId?: number): Promise<WalletAllocation> {
-  const empty: WalletAllocation = { legacy: spend, entries: [] };
+  const empty: WalletAllocation = { legacy: spend, entries: [], giftDebits: [] };
   if (!salonPrepaidEnabled() || spend === 0n) return empty;
   const date = salonDate();
   const all = await tx.select().from(giftCardsTable).where(eq(giftCardsTable.clientId, clientId)).orderBy(giftCardsTable.id).for("update");
   const active = all.filter((card) => card.status === "active" && (card.expiryDate === null || card.expiryDate >= date));
   const trackedFace = all.reduce((sum, card) => sum + (parseLedgerAmount(card.remainingBalance)?.minorUnits ?? 0n), 0n);
   const availableLegacy = wallet > trackedFace ? wallet - trackedFace : 0n;
-  const result: WalletAllocation = { legacy: 0n, entries: [] };
+  const result: WalletAllocation = { legacy: 0n, entries: [], giftDebits: [] };
   let unallocated = spend;
   if (cardId !== undefined && !active.some((card) => card.id === cardId)) {
     throw new SalonPrepaidError("Gift card not found or inactive.");
@@ -170,7 +174,9 @@ export async function allocateGiftWallet(tx: AccountingTransaction, clientId: nu
     } else {
       result.legacy += used;
     }
-    await tx.update(giftCardsTable).set({ remainingBalance: formatMoney(left - used) }).where(eq(giftCardsTable.id, card.id));
+    const faceAfter = formatMoney(left - used);
+    result.giftDebits.push({ cardId: card.id, faceBefore: formatMoney(left), faceAfter });
+    await tx.update(giftCardsTable).set({ remainingBalance: faceAfter }).where(eq(giftCardsTable.id, card.id));
     unallocated -= used;
     if (unallocated === 0n) break;
   }
@@ -265,6 +271,7 @@ export async function postWalletSale(tx: AccountingTransaction, saleId: number, 
   }
   await tx.insert(lines).values(posting);
   await saveWalletMovements(tx, journal.id, allocation, actor);
+  return journal.id;
 }
 
 export async function salonPurchaseStatuses(kind: "package" | "membership", ids: number[]) {

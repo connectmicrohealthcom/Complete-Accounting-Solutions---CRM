@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { Router, type IRouter } from "express";
 import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
-import { db, accountingCardSettlementLinesTable, accountingCreditsTable, accountingPaymentBatchesTable, accountingPaymentsTable, accountingPrepaidBalancesTable, accountingPrepaidMovementsTable, accountingRefundsTable, accountingStaffPayablesTable, accountingStaffPayoutsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable, staffTable, wagePaymentsTable } from "@workspace/db";
+import { db, salesTable, accountingCardSettlementLinesTable, accountingCreditsTable, accountingPaymentBatchesTable, accountingPaymentsTable, accountingPrepaidBalancesTable, accountingPrepaidMovementsTable, accountingRefundsTable, accountingStaffPayablesTable, accountingStaffPayoutsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable, staffTable, wagePaymentsTable } from "@workspace/db";
 import { audit, isCalendarDate, assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
 import { hasAccountingAccess, requireAccountingAccess } from "../services/accounting-access";
 import { formatMoney, parseTaxRate } from "../services/document-vat";
 import { restoreDirectGiftUse, restoreSalonServiceUse, salonDate } from "../services/salon-prepaid";
+import { restoreWalletCheckout } from "../services/wallet-checkout";
 import { previewOpeningBalances } from "../services/opening-balances";
 
 import { canApprovePayment, guardPaymentJournalReversal, lockPaymentSource, lockPaymentSources, openPaymentBalances, PaymentError, rejectLegacyControlAllocation } from "../services/accounting-payments";
@@ -225,12 +226,16 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       }
       const salonServiceUse = original.referenceType === "salon_package_use" || original.referenceType === "salon_membership_use";
       const directGiftUse = original.referenceType === "salon_gift_card_use";
-      if ((salonServiceUse || directGiftUse) && !await hasAccountingAccess(tx, req, "manage_prepaid_balances")) {
+      const [sale] = original.referenceType === "sale" ? await tx.select({ id: salesTable.id, method: salesTable.paymentMethod })
+        .from(salesTable).where(eq(salesTable.id, original.referenceId ?? 0)) : [];
+      const walletCheckout = sale?.method === "wallet";
+      if (walletCheckout && original.reversalOfId !== null) throw new PaymentError("Only the original wallet sale can be reversed.");
+      if ((salonServiceUse || directGiftUse || walletCheckout) && !await hasAccountingAccess(tx, req, "manage_prepaid_balances")) {
         throw new PaymentError("You do not have prepaid ledger permission.", 403);
       }
       const [managedUse] = original.referenceType === "sale" ? await tx.select({ id: accountingPrepaidMovementsTable.id })
         .from(accountingPrepaidMovementsTable).where(eq(accountingPrepaidMovementsTable.journalEntryId, id)).limit(1) : [];
-      if (original.referenceType === "salon_prepaid_use" || managedUse) {
+      if (original.referenceType === "salon_prepaid_use" || (managedUse && !walletCheckout)) {
         throw new PaymentError("A salon service use cannot be reversed from the journal alone.");
       }
       if (original.referenceType === "salon_prepaid_receipt" || original.referenceType === "accounting_prepaid_balance" || original.referenceType === "accounting_prepaid_movement") {
@@ -337,11 +342,12 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       `);
       if (matched.rows.length) throw new PaymentError("Remove the bank match before reversing this journal.");
       const now = new Date();
-      const entryDate = salonServiceUse || directGiftUse || ["accounting_credit", "accounting_refund", "accounting_card_settlement", "accounting_staff_payable", "accounting_staff_payout", "accounting_prepaid_balance", "accounting_prepaid_movement"].includes(original.referenceType ?? "")
+      const entryDate = salonServiceUse || directGiftUse || walletCheckout || ["accounting_credit", "accounting_refund", "accounting_card_settlement", "accounting_staff_payable", "accounting_staff_payout", "accounting_prepaid_balance", "accounting_prepaid_movement"].includes(original.referenceType ?? "")
         ? salonDate(now)
         : now.toISOString().slice(0, 10);
       if (salonServiceUse) await restoreSalonServiceUse(tx, original, actor);
       if (directGiftUse) await restoreDirectGiftUse(tx, original, actor);
+      if (walletCheckout) await restoreWalletCheckout(tx, sale.id, id, actor, entryDate, now);
       await assertOpenPeriod(tx, entryDate);
       const lines=await tx.select().from(journalLinesTable).where(eq(journalLinesTable.journalEntryId,id));
       const [reversal]=await tx.insert(journalEntriesTable).values({

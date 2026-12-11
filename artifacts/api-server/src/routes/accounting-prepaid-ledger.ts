@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Router, type IRouter, type Response } from "express";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
-  accountingPrepaidBalancesTable as balances, accountingPrepaidMovementsTable as movements,
+  accountingWalletCheckoutsTable, salesTable, accountingPrepaidBalancesTable as balances, accountingPrepaidMovementsTable as movements,
   accountingCreditsTable as credits, accountingDocumentDraftsTable as documents, counterpartiesTable, accountsTable, clientPackagesTable, clientMembershipsTable, giftCardsTable, appointmentsTable, clientsTable, db, journalEntriesTable as journals, journalLinesTable as lines, prepaidKinds,
 } from "@workspace/db";
 import { assertOpenPeriod, audit, CLOSED_PERIOD_MESSAGE, ensureDefaultAccounts, isCalendarDate, parseLedgerAmount } from "../services/accounting";
@@ -35,6 +35,20 @@ function handleError(error: unknown, res: Response) {
   }
   throw error;
 }
+
+router.get(`${path}/wallet-checkouts`, async (_req, res) => {
+  if (!salonPrepaidEnabled()) { res.json(null); return; }
+  const checkouts = await db.select({
+    saleId: salesTable.id, journalId: accountingWalletCheckoutsTable.journalId,
+    customerName: clientsTable.name, amount: salesTable.total,
+    date: journals.entryDate, voidedAt: salesTable.voidedAt,
+  }).from(accountingWalletCheckoutsTable)
+    .innerJoin(salesTable, eq(salesTable.id, accountingWalletCheckoutsTable.saleId))
+    .innerJoin(clientsTable, eq(clientsTable.id, salesTable.clientId))
+    .innerJoin(journals, eq(journals.id, accountingWalletCheckoutsTable.journalId))
+    .orderBy(desc(salesTable.id)).limit(50);
+  res.json(checkouts);
+});
 
 const booking = appointmentsTable;
 const paidMockBooking = and(eq(booking.bookingSource, "online"), eq(booking.paymentStatus, "paid"),
