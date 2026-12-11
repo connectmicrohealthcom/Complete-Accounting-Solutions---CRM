@@ -207,6 +207,7 @@ async function main(){
  const afterCredit = await request<typeof balancesBeforeCredit>(paymentRoute);
  assert.equal(afterCredit.balances.find((balance) => balance.id === source.id)?.remaining, "35.00");
  const testAvailability = await request<{ enabled: boolean }>("/api/accounting/einvoice-test");
+ if (process.env.CI === "true") assert.equal(testAvailability.enabled, true);
  if (testAvailability.enabled) {
    const path = `/api/accounting/einvoice-test/documents/${taxableInvoice.id}`;
    const before = (await request<unknown[]>("/api/accounting/journals")).length;
@@ -273,6 +274,36 @@ async function main(){
  await expectStatus(await post(`/api/accounting/journals/${credit.journalEntryId}/reverse`), 201, "Reverse the credit and restore availability");
  const afterReversal = await request<typeof balancesBeforeCredit>(paymentRoute);
  assert.equal(afterReversal.balances.find((balance) => balance.id === source.id)?.remaining, "105.00");
+
+ const depositLedgerRoute = "/api/accounting/prepaid-ledger";
+ const depositReceipt = await request<{ id: number }>(depositLedgerRoute, {
+   method: "POST", body: JSON.stringify({ kind: "deposit", reference: "DEPOSIT-TEST-1", customerName: vatCustomer.name,
+     counterpartyId: vatCustomer.id, amount: "40.00", date: today, fundsAccountId: cash.id, confirmed: true }),
+ });
+ const eligibleInvoices = await request<Array<{ id: number }>>(`${depositLedgerRoute}/${depositReceipt.id}/invoices`);
+ assert.deepEqual(eligibleInvoices.map((row) => row.id), [taxableInvoice.id]);
+ const depositApplication = `${depositLedgerRoute}/${depositReceipt.id}/apply`;
+ const applyInput = { invoiceId: taxableInvoice.id, amount: "21.00", date: today, requestKey: randomUUID(), confirmed: true };
+ await expectStatus(await post(depositApplication, { ...applyInput, invoiceId: billToPost.id }), 400, "Reject a supplier bill for a customer deposit");
+ await expectStatus(await post(depositApplication, { ...applyInput, amount: "40.01" }), 409, "Do not apply more than the deposit");
+ const repeatedApplication = await Promise.all([post(depositApplication, applyInput), post(depositApplication, applyInput)]);
+ assert.deepEqual(repeatedApplication.map((row) => row.status).sort(), [200, 201]);
+ const application = await repeatedApplication[0].json() as { id: number };
+ const dueAfterDeposit = await request<typeof balancesBeforeCredit>(paymentRoute);
+ assert.equal(dueAfterDeposit.balances.find((row) => row.id === source.id)?.remaining, "84.00");
+ const depositReport = await request<{ totalRevenue: number }>(cashReport);
+ assert.equal(Math.round((depositReport.totalRevenue - beforeCash.totalRevenue) * 100), 2000);
+ const ledgerAfterDeposit = await request<{ balances: Array<{ id: number; remaining: string; journalEntryId: number }> }>(depositLedgerRoute);
+ const receivedDeposit = ledgerAfterDeposit.balances.find((row) => row.id === depositReceipt.id)!;
+ assert.equal(receivedDeposit.remaining, "19.00");
+ const depositHistory = await request<Array<{ id: number; journalEntryId: number }>>(`${depositLedgerRoute}/${depositReceipt.id}/movements`);
+ const applicationJournal = depositHistory.find((row) => row.id === application.id)!.journalEntryId;
+ await expectStatus(await post(`/api/accounting/journals/${applicationJournal}/reverse`), 201, "Restore deposit and invoice by reversal");
+ const ledgerAfterDepositReversal = await request<typeof ledgerAfterDeposit>(depositLedgerRoute);
+ assert.equal(ledgerAfterDepositReversal.balances.find((row) => row.id === depositReceipt.id)?.remaining, "40.00");
+ const cashAfterDepositReversal = await request<{ totalRevenue: number }>(cashReport);
+ assert.equal(cashAfterDepositReversal.totalRevenue, beforeCash.totalRevenue);
+ await expectStatus(await post(`/api/accounting/journals/${receivedDeposit.journalEntryId}/reverse`), 201, "Reverse the unallocated test deposit");
 
  const secondInvoice = await request<TaxDocument>(`${draftsPath}/${invoice.id}/post`, {
    method: "POST", body: JSON.stringify({ version: 2, ledgerAccountId: revenue.id }),

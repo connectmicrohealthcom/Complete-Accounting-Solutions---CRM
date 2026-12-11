@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
-type Credit = { id: number; purpose: "credit" | "write_off"; amount: string; vat: string; reason: string; date: string; journalEntryId: number; status: string };
+type Credit = { id: number; purpose: "credit" | "write_off" | "prepaid_application"; amount: string; vat: string; reason: string; date: string; journalEntryId: number; status: string };
 const today = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Dubai" }).format(new Date());
 
 export function DocumentCredits({ id, date, canPost, canReverse, canWriteOff, accounts, request, onLedgerChange }: {
@@ -61,10 +61,10 @@ export function DocumentCredits({ id, date, canPost, canReverse, canWriteOff, ac
       {credits.data?.length === 0 && <p className="text-sm text-muted-foreground">No credits or write-offs recorded.</p>}
       {credits.data?.map((credit) => <div key={credit.id} className="flex flex-wrap items-start justify-between gap-2 rounded-lg border p-3 text-sm">
         <div>
-          <p>{credit.purpose === "write_off" ? "Write-off" : "Credit"} · AED {credit.amount} · VAT AED {credit.vat} · {credit.date}{credit.status === "reversed" && " · Reversed"}</p>
+          <p>{credit.purpose === "write_off" ? "Write-off" : credit.purpose === "prepaid_application" ? "Deposit applied" : "Credit"} · AED {credit.amount} · VAT AED {credit.vat} · {credit.date}{credit.status === "reversed" && " · Reversed"}</p>
           <p className="text-muted-foreground">{credit.reason} · Journal #{credit.journalEntryId}</p>
         </div>
-        {canReverse && credit.status === "posted" && (reverseId === credit.id
+        {canReverse && credit.purpose !== "prepaid_application" && credit.status === "posted" && (reverseId === credit.id
           ? <div className="flex gap-2">
               <Button size="sm" variant="outline" disabled={reverse.isPending} onClick={() => reverse.mutate(credit.journalEntryId)}>Confirm reversal</Button>
               <Button size="sm" variant="ghost" disabled={reverse.isPending} onClick={() => setReverseId(null)}>Cancel</Button>

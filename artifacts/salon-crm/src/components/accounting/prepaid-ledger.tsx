@@ -4,7 +4,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
 type Account = { id: number; code: string; name: string };
-type Balance = { id: number; kind: keyof typeof kinds; customerName: string; reference: string; date: string; remaining: string; originalAmount: string; expiryDate: string | null; journalEntryId: number };
+type Balance = { id: number; kind: keyof typeof kinds; customerName: string; counterpartyId: number | null; reference: string; date: string; remaining: string; originalAmount: string; expiryDate: string | null; journalEntryId: number };
+type Invoice = { id: number; heading: string; date: string; available: string };
 type Movement = { id: number; movement: string; amount: string; date: string; journalEntryId: number; status: string };
 const kinds = { deposit: "Booking deposit", gift_card: "Gift card", wallet: "Wallet credit", package: "Package", membership: "Membership" };
 const route = "/api/accounting/prepaid-ledger";
@@ -18,14 +19,21 @@ export function PrepaidLedger({ request, accounts, onLedgerChange }: {
   onLedgerChange: () => Promise<void>;
 }) {
   const client = useQueryClient();
+  const [customerId, setCustomerId] = useState("");
+  const [customerName, setCustomerName] = useState("");
   const [selected, setSelected] = useState<number | null>(null);
   const [movement, setMovement] = useState("use");
   const [formKey, setFormKey] = useState(0);
   const [reverseId, setReverseId] = useState<number | null>(null);
   const last = useRef<{ fields: string; key: string } | null>(null);
-  const data = useQuery({ queryKey: key, queryFn: () => request<{ balances: Balance[]; funds: Account[] }>(route) });
+  const data = useQuery({ queryKey: key, queryFn: () => request<{ balances: Balance[]; funds: Account[]; customers: Array<{ id: number; name: string }> }>(route) });
   const balance = data.data?.balances.find((item) => item.id === selected);
   const history = useQuery({ queryKey: [...key, selected], queryFn: () => request<Movement[]>(`${route}/${selected}/movements`), enabled: !!selected });
+  const invoices = useQuery({
+    queryKey: [...key, "invoices", selected],
+    queryFn: () => request<Invoice[]>(`${route}/${selected}/invoices`),
+    enabled: balance?.kind === "deposit" && balance.counterpartyId !== null && Number(balance.remaining) > 0,
+  });
   const funds = data.data?.funds ?? [];
   const options = movement === "refund" ? funds : accounts.filter((account) => account.isActive &&
     (account.type === "revenue" || (movement === "expiry" && account.type === "liability")));
@@ -34,6 +42,8 @@ export function PrepaidLedger({ request, accounts, onLedgerChange }: {
     await Promise.all([
       client.invalidateQueries({ queryKey: key }),
       client.invalidateQueries({ queryKey: ["accounting", "statements"] }),
+      client.invalidateQueries({ queryKey: ["accounting", "payments"] }),
+      client.invalidateQueries({ queryKey: ["accounting", "document-credits"] }),
       onLedgerChange(),
     ]);
   }
@@ -41,20 +51,25 @@ export function PrepaidLedger({ request, accounts, onLedgerChange }: {
     mutationFn: ({ url, body }: { url: string; body: object }) => request(url, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
     }),
-    onSuccess: async () => { last.current = null; setFormKey((value) => value + 1); await refresh(); },
+    onSuccess: async (_result, variables) => {
+      last.current = null;
+      if (variables.url === route) { setCustomerId(""); setCustomerName(""); }
+      setFormKey((value) => value + 1);
+      await refresh();
+    },
   });
   const reversal = useMutation({
     mutationFn: (id: number) => request(`/api/accounting/journals/${id}/reverse`, { method: "POST" }),
     onSuccess: refresh,
   });
-  function submit(event: FormEvent<HTMLFormElement>, action: "open" | "change" | "extend") {
+  function submit(event: FormEvent<HTMLFormElement>, action: "open" | "change" | "extend" | "apply") {
     event.preventDefault();
     const fields = Object.fromEntries(new FormData(event.currentTarget));
     const serialized = JSON.stringify({ action, selected, movement, fields });
     if (last.current?.fields !== serialized) last.current = { fields: serialized, key: crypto.randomUUID() };
-    const url = action === "open" ? route : `${route}/${selected}/${action === "change" ? "movements" : "extend"}`;
+    const url = action === "open" ? route : `${route}/${selected}/${action === "change" ? "movements" : action}`;
     save.mutate({
-      url, body: { ...fields, movement, fundsAccountId: Number(fields.fundsAccountId), accountId: Number(fields.accountId),
+      url, body: { ...fields, movement, counterpartyId: Number(customerId) || null, invoiceId: Number(fields.invoiceId), fundsAccountId: Number(fields.fundsAccountId), accountId: Number(fields.accountId),
         confirmed: fields.confirmed === "on", requestKey: last.current.key, previousExpiryDate: balance?.expiryDate },
     });
   }
@@ -80,7 +95,18 @@ export function PrepaidLedger({ request, accounts, onLedgerChange }: {
             {Object.entries(kinds).map(([value, title]) => <option key={value} value={value}>{title}</option>)}
           </select>
         </label>
-        <label className="space-y-1 text-sm">Customer<Input name="customerName" maxLength={160} required /></label>
+        <label className="space-y-1 text-sm">Saved customer (optional)
+          <select className={selectClass} value={customerId} onChange={(event) => {
+            setCustomerId(event.target.value);
+            const saved = data.data?.customers.find((row) => String(row.id) === event.target.value);
+            if (saved) setCustomerName(saved.name);
+          }}>
+            <option value="">Enter name manually</option>
+            {data.data?.customers.map((row) => <option value={row.id} key={row.id}>{row.name} · #{row.id}</option>)}
+          </select>
+        </label>
+        <label className="space-y-1 text-sm">Customer<Input name="customerName" value={customerName}
+          readOnly={customerId !== ""} onChange={(event) => setCustomerName(event.target.value)} maxLength={160} required /></label>
         <label className="space-y-1 text-sm">Booking, card or payment reference<Input name="reference" maxLength={100} required /></label>
         <label className="space-y-1 text-sm">Amount received (AED)<Input name="amount" inputMode="decimal" pattern={amountPattern} required /></label>
         <label className="space-y-1 text-sm">Receipt date<Input name="date" type="date" required /></label>
@@ -129,6 +155,25 @@ export function PrepaidLedger({ request, accounts, onLedgerChange }: {
         </fieldset>
         <Button type="submit" disabled={save.isPending}>Post change</Button>
       </form>}
+      {balance.kind === "deposit" && balance.counterpartyId !== null && Number(balance.remaining) > 0 && <details className="border-t pt-2">
+        <summary className="cursor-pointer text-sm font-medium">Apply deposit to an invoice</summary>
+        {invoices.error && <p role="alert" className="text-sm text-destructive">{invoices.error.message}</p>}
+        {invoices.isSuccess && invoices.data.length === 0 && <p className="mt-2 text-sm text-muted-foreground">No available invoices for this customer.</p>}
+        {!!invoices.data?.length && <form key={`apply-${balance.id}-${formKey}`} className="mt-2 space-y-2" onSubmit={(event) => submit(event, "apply")}>
+          <fieldset className="grid gap-3 sm:grid-cols-2" disabled={save.isPending}>
+            <label className="space-y-1 text-sm sm:col-span-2">Posted invoice
+              <select name="invoiceId" required defaultValue="" className={selectClass}>
+                <option value="">Choose invoice</option>
+                {invoices.data.map((row) => <option key={row.id} value={row.id}>{row.heading} #{row.id} · {row.date} · AED {row.available} available</option>)}
+              </select>
+            </label>
+            <label className="space-y-1 text-sm">Amount (AED)<Input name="amount" inputMode="decimal" pattern={amountPattern} required /></label>
+            <label className="space-y-1 text-sm">Application date<Input name="date" type="date" min={balance.date} required /></label>
+            <label className="flex items-center gap-2 text-sm sm:col-span-2"><input type="checkbox" name="confirmed" required /> Apply this amount from the deposit to the selected invoice.</label>
+          </fieldset>
+          <Button type="submit" disabled={save.isPending}>Apply deposit</Button>
+        </form>}
+      </details>}
       {balance.expiryDate && Number(balance.remaining) > 0 && <details className="border-t pt-2">
         <summary className="cursor-pointer text-sm font-medium">Extend this ledger balance</summary>
         <form key={`extend-${balance.id}-${formKey}`} className="mt-2 space-y-2" onSubmit={(event) => submit(event, "extend")}>
@@ -141,7 +186,7 @@ export function PrepaidLedger({ request, accounts, onLedgerChange }: {
       </details>}
       {history.error && <p role="alert" className="text-sm text-destructive">{history.error.message}</p>}
       {history.data?.map((row) => <div key={row.id} className="flex flex-wrap items-center justify-between gap-2 border-t pt-2 text-sm">
-        <p className="capitalize">{row.movement} · AED {row.amount} · {row.date} · Journal #{row.journalEntryId}{row.status === "reversed" && " · Reversed"}</p>
+        <p className="capitalize">{row.movement === "apply" ? "Applied to invoice" : row.movement} · AED {row.amount} · {row.date} · Journal #{row.journalEntryId}{row.status === "reversed" && " · Reversed"}</p>
         {row.status === "posted" && reverseControl(row.journalEntryId)}
       </div>)}
     </section>}

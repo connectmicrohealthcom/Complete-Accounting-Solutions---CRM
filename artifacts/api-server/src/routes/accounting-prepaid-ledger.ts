@@ -1,12 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { Router, type IRouter, type Response } from "express";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   accountingPrepaidBalancesTable as balances, accountingPrepaidMovementsTable as movements,
-  accountsTable, db, journalEntriesTable as journals, journalLinesTable as lines, prepaidKinds,
+  accountingCreditsTable as credits, accountingDocumentDraftsTable as documents, counterpartiesTable, accountsTable, db, journalEntriesTable as journals, journalLinesTable as lines, prepaidKinds,
 } from "@workspace/db";
 import { assertOpenPeriod, audit, CLOSED_PERIOD_MESSAGE, ensureDefaultAccounts, isCalendarDate, parseLedgerAmount } from "../services/accounting";
 import { requireAccountingAccess } from "../services/accounting-access";
-import { PaymentError, paymentFundsAccounts } from "../services/accounting-payments";
+import { openPaymentBalances, PaymentError, paymentFundsAccounts } from "../services/accounting-payments";
 import { formatMoney } from "../services/document-vat";
 
 const router: IRouter = Router();
@@ -35,7 +36,7 @@ function handleError(error: unknown, res: Response) {
 router.get(path, async (_req, res) => {
   const result = await db.execute(sql`
     SELECT prepaid.id, prepaid.kind, prepaid.reference, prepaid.customer_name AS "customerName",
-      prepaid.original_amount AS "originalAmount", prepaid.expiry_date AS "expiryDate", entry.entry_date AS date,
+      prepaid.counterparty_id AS "counterpartyId", prepaid.original_amount AS "originalAmount", prepaid.expiry_date AS "expiryDate", entry.entry_date AS date,
       prepaid.journal_entry_id AS "journalEntryId",
       prepaid.original_amount - COALESCE(changes.used, 0) AS remaining
     FROM cas_private.accounting_prepaid_balances prepaid
@@ -49,17 +50,21 @@ router.get(path, async (_req, res) => {
     WHERE entry.status = 'posted'
     ORDER BY entry.entry_date DESC, prepaid.id DESC
   `);
-  const funds = await paymentFundsAccounts(db);
-  res.json({ balances: result.rows, funds: funds.filter((account) => account.code !== "1010") });
+  const [funds, customers] = await Promise.all([
+    paymentFundsAccounts(db),
+    db.select({ id: counterpartiesTable.id, name: counterpartiesTable.name }).from(counterpartiesTable)
+      .where(eq(counterpartiesTable.type, "customer")).orderBy(counterpartiesTable.name),
+  ]);
+  res.json({ customers, balances: result.rows, funds: funds.filter((account) => account.code !== "1010") });
 });
 
 router.post(path, async (req, res) => {
-  const { kind, date, expiryDate: rawExpiry, fundsAccountId, confirmed } = req.body ?? {};
+  const { kind, date, expiryDate: rawExpiry, fundsAccountId, counterpartyId = null, confirmed } = req.body ?? {};
   const reference = label(req.body?.reference, 100);
   const customerName = label(req.body?.customerName, 160);
   const amount = parseLedgerAmount(req.body?.amount);
   const expiryDate = rawExpiry || null;
-  if (!prepaidKinds.includes(kind) || !reference || !customerName || !validId(fundsAccountId) ||
+  if ((counterpartyId !== null && !validId(counterpartyId)) || !prepaidKinds.includes(kind) || !reference || !customerName || !validId(fundsAccountId) ||
       !amount || amount.minorUnits <= 0n || !isCalendarDate(date) ||
       (expiryDate !== null && (!isCalendarDate(expiryDate) || expiryDate < date)) || confirmed !== true) {
     res.status(400).json({ error: "Enter the customer, source reference, received amount, payment account and valid dates." });
@@ -78,9 +83,15 @@ router.post(path, async (req, res) => {
         const [fundsLine] = await tx.select({ accountId: lines.accountId }).from(lines)
           .where(and(eq(lines.journalEntryId, prior.record.journalEntryId), sql`${lines.debit} > 0`));
         if (prior.actor === actor && prior.status === "posted" && prior.date === date && prior.record.expiryDate === expiryDate &&
-            prior.record.customerName === customerName && prior.record.originalAmount === formatMoney(amount.minorUnits) &&
+            prior.record.customerName === customerName && prior.record.counterpartyId === counterpartyId && prior.record.originalAmount === formatMoney(amount.minorUnits) &&
             fundsLine?.accountId === fundsAccountId) return { status: 200, id: prior.record.id };
         throw new PaymentError("This prepaid reference has already been recorded.");
+      }
+      if (counterpartyId !== null) {
+        const [customer] = await tx.select({ id: counterpartiesTable.id }).from(counterpartiesTable).where(and(
+          eq(counterpartiesTable.id, counterpartyId), eq(counterpartiesTable.type, "customer"), eq(counterpartiesTable.name, customerName),
+        )).for("share");
+        if (!customer) throw new PaymentError("Choose a saved customer matching the entered name.", 400);
       }
       await assertOpenPeriod(tx, date);
       await ensureDefaultAccounts(tx);
@@ -98,7 +109,7 @@ router.post(path, async (req, res) => {
         { journalEntryId: journal.id, accountId: liability.id, credit: value },
       ]);
       const [created] = await tx.insert(balances).values({
-        kind, reference: ref, customerName, originalAmount: value, liabilityAccountId: liability.id, journalEntryId: journal.id, expiryDate,
+        kind, reference: ref, customerName, counterpartyId, originalAmount: value, liabilityAccountId: liability.id, journalEntryId: journal.id, expiryDate,
       }).returning();
       await audit(tx, "post", "accounting_prepaid_balance", created.id, null, created, actor);
       return { status: 201, id: created.id };
@@ -177,6 +188,94 @@ router.post(`${path}/:id/movements`, async (req, res) => {
       const [created] = await tx.insert(movements).values({ requestKey, balanceId: id, movement, amount: value, journalEntryId: journal.id }).returning();
       await audit(tx, "post", "accounting_prepaid_movement", created.id, null, created, actor);
       return { status: 201, id: created.id };
+    });
+    res.status(result.status).json({ id: result.id });
+  } catch (error) { handleError(error, res); }
+});
+
+router.get(`${path}/:id/invoices`, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!validId(id)) { res.status(400).json({ error: "Choose a prepaid balance." }); return; }
+  const [prepaid] = await db.select().from(balances).where(eq(balances.id, id));
+  if (!prepaid || prepaid.kind !== "deposit" || prepaid.counterpartyId === null) { res.json([]); return; }
+  const invoices = await db.select({ id: documents.id, heading: documents.heading, journalId: documents.journalEntryId, date: documents.documentDate })
+    .from(documents).where(and(eq(documents.counterpartyId, prepaid.counterpartyId), eq(documents.kind, "customer_invoice")));
+  const byJournal = new Map(invoices.map((invoice) => [invoice.journalId, invoice]));
+  const journalIds = invoices.flatMap((invoice) => invoice.journalId === null ? [] : [invoice.journalId]);
+  if (!journalIds.length) { res.json([]); return; }
+  const sourceIds = await db.select({ id: lines.id }).from(lines).innerJoin(accountsTable, eq(accountsTable.id, lines.accountId))
+    .where(and(eq(accountsTable.code, "1100"), inArray(lines.journalEntryId, journalIds)));
+  res.json((await openPaymentBalances(db, sourceIds.map((line) => line.id))).flatMap((row) => {
+    const invoice = byJournal.get(row.journalId);
+    return invoice && parseLedgerAmount(row.available)!.minorUnits > 0n ? [{ ...invoice, available: row.available }] : [];
+  }));
+});
+
+router.post(`${path}/:id/apply`, async (req, res) => {
+  const id = Number(req.params.id);
+  const { invoiceId, date, requestKey, confirmed } = req.body ?? {};
+  const amount = parseLedgerAmount(req.body?.amount);
+  if (!validId(id) || !validId(invoiceId) || !isCalendarDate(date) || !amount || amount.minorUnits <= 0n || confirmed !== true ||
+      typeof requestKey !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestKey)) {
+    res.status(400).json({ error: "Choose an invoice, confirm the amount and enter the application date." }); return;
+  }
+  const actor = req.session.staffId!;
+  const value = formatMoney(amount.minorUnits);
+  try {
+    const result = await db.transaction(async (tx) => {
+      const [prepaid] = await tx.select().from(balances).where(eq(balances.id, id));
+      const [invoice] = await tx.select().from(documents).where(eq(documents.id, invoiceId));
+      if (!prepaid || prepaid.kind !== "deposit" || prepaid.counterpartyId === null || !invoice?.journalEntryId ||
+          invoice.kind !== "customer_invoice" || invoice.counterpartyId !== prepaid.counterpartyId) {
+        throw new PaymentError("Choose a deposit and an invoice linked to the same saved customer.", 400);
+      }
+      const originals = await tx.select().from(journals)
+        .where(inArray(journals.id, [prepaid.journalEntryId, invoice.journalEntryId])).orderBy(journals.id).for("update");
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(1128354567, hashtext(${requestKey.toLowerCase()}))`);
+      const [prior] = await tx.select({ record: movements, date: journals.entryDate, actor: journals.createdBy, invoiceId: credits.documentId })
+        .from(movements).innerJoin(journals, eq(journals.id, movements.journalEntryId))
+        .leftJoin(credits, eq(credits.journalEntryId, journals.id)).where(eq(movements.requestKey, requestKey));
+      if (prior) {
+        if (prior.actor === actor && prior.record.balanceId === id && prior.record.movement === "apply" &&
+            prior.date === date && prior.invoiceId === invoiceId && prior.record.amount === value) return { status: 200, id: prior.record.id };
+        throw new PaymentError("This request key already belongs to another prepaid change.");
+      }
+      if (originals.length !== 2 || originals.some((entry) => entry.status !== "posted" || entry.entryDate > date)) {
+        throw new PaymentError("Choose posted entries and a date on or after both postings.");
+      }
+      const [current] = await tx.select({ expiryDate: balances.expiryDate }).from(balances).where(eq(balances.id, id));
+      if (current.expiryDate && date > current.expiryDate) throw new PaymentError("This deposit has expired.");
+      const [control] = await tx.select({ id: lines.id, accountId: lines.accountId }).from(lines)
+        .innerJoin(accountsTable, eq(accountsTable.id, lines.accountId)).where(and(
+          eq(lines.journalEntryId, invoice.journalEntryId), eq(accountsTable.code, "1100"),
+        ));
+      const [open] = control ? await openPaymentBalances(tx, control.id) : [];
+      const max = open && parseLedgerAmount(open.available);
+      if (!control || !max || amount.minorUnits > max.minorUnits) throw new PaymentError("This amount exceeds the invoice balance after pending payments.");
+      const [used] = await tx.select({ amount: sql<string>`COALESCE(SUM(${movements.amount}), 0)` }).from(movements)
+        .innerJoin(journals, eq(journals.id, movements.journalEntryId))
+        .where(and(eq(movements.balanceId, id), eq(journals.status, "posted")));
+      if (amount.minorUnits + parseLedgerAmount(used.amount)!.minorUnits > parseLedgerAmount(prepaid.originalAmount)!.minorUnits) {
+        throw new PaymentError("This amount exceeds the available deposit.");
+      }
+      await assertOpenPeriod(tx, date);
+      const description = `Deposit ${prepaid.reference} applied to invoice #${invoiceId}`;
+      const [entry] = await tx.insert(journals).values({
+        entryDate: date, description, referenceType: "accounting_credit", referenceId: invoiceId, source: "prepaid", createdBy: actor,
+      }).returning();
+      await tx.insert(lines).values([
+        { journalEntryId: entry.id, accountId: prepaid.liabilityAccountId, counterpartyId: prepaid.counterpartyId, debit: value },
+        { journalEntryId: entry.id, accountId: control.accountId, counterpartyId: prepaid.counterpartyId, credit: value },
+      ]);
+      await tx.insert(credits).values({
+        requestKey: randomUUID(), documentId: invoiceId, sourceLineId: control.id, journalEntryId: entry.id,
+        purpose: "prepaid_application", amount: value, vat: "0.00", reason: description, createdBy: actor,
+      });
+      const [movement] = await tx.insert(movements).values({
+        requestKey, balanceId: id, movement: "apply", amount: value, journalEntryId: entry.id,
+      }).returning();
+      await audit(tx, "apply", "accounting_prepaid_movement", movement.id, null, { ...movement, invoiceId }, actor);
+      return { status: 201, id: movement.id };
     });
     res.status(result.status).json({ id: result.id });
   } catch (error) { handleError(error, res); }

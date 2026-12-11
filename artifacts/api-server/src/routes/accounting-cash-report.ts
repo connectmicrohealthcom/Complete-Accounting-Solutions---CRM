@@ -80,6 +80,11 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
       JOIN document_accounts document ON document.source_line_id = payment.source_line_id
       JOIN journal_events event ON event.original_id = refund.journal_entry_id
       UNION ALL
+      SELECT credit.document_id, event.id, event.entry_date, event.direction * credit.amount, 0::numeric, 0::numeric
+      FROM cas_private.accounting_credits credit
+      JOIN journal_events event ON event.original_id = credit.journal_entry_id
+      WHERE credit.purpose = 'prepaid_application'
+      UNION ALL
       SELECT credit.document_id, event.id, event.entry_date,
         0::numeric, event.direction * credit.amount, event.direction * (credit.amount - credit.vat)
       FROM cas_private.accounting_credits credit

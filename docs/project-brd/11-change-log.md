@@ -1,5 +1,11 @@
 # Change Log
 
+## 11 December 2026 — Apply a customer deposit to an invoice
+
+- Link a deposit to a saved customer and select one of that customer's posted invoices. The application reduces the outstanding deposit and receivable together.
+- Respect amounts reserved by pending payments, match the saved customer, and prevent duplicate applications. The application creates no extra accrued revenue and does not change invoice VAT.
+- Cash-basis profit and loss includes the applied amount. Reversing the application restores both balances.
+
 ## 11 December 2026 — E-invoice test workflow
 
 - Test a posted customer invoice and a linked credit note with sample business identities and simulated provider responses.

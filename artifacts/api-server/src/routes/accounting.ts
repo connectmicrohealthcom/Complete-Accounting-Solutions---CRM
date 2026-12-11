@@ -282,10 +282,22 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
           throw new PaymentError("Resolve the newer payments or credits on this balance before reversing the refund.");
         }
       } else if (original.referenceType === "accounting_credit") {
-        if (!await hasAccountingAccess(tx, req, "reverse_documents")) throw new PaymentError("You do not have credit reversal permission.", 403);
         const [credit] = await tx.select().from(accountingCreditsTable).where(eq(accountingCreditsTable.journalEntryId, id));
         if (!credit) throw new PaymentError("Only the original credit journal can be reversed.");
-        await lockPaymentSource(tx, credit.sourceLineId);
+        if (credit.purpose === "prepaid_application") {
+          if (!await hasAccountingAccess(tx, req, "manage_prepaid_balances")) throw new PaymentError("You do not have prepaid ledger permission.", 403);
+          const [source] = await tx.select({ prepaidJournalId: accountingPrepaidBalancesTable.journalEntryId, invoiceJournalId: journalLinesTable.journalEntryId })
+            .from(accountingPrepaidMovementsTable)
+            .innerJoin(accountingPrepaidBalancesTable, eq(accountingPrepaidBalancesTable.id, accountingPrepaidMovementsTable.balanceId))
+            .innerJoin(journalLinesTable, eq(journalLinesTable.id, credit.sourceLineId))
+            .where(eq(accountingPrepaidMovementsTable.journalEntryId, id));
+          if (!source) throw new PaymentError("The linked deposit is missing.");
+          await tx.select({ id: journalEntriesTable.id }).from(journalEntriesTable)
+            .where(inArray(journalEntriesTable.id, [source.prepaidJournalId, source.invoiceJournalId])).orderBy(journalEntriesTable.id).for("update");
+        } else {
+          if (!await hasAccountingAccess(tx, req, "reverse_documents")) throw new PaymentError("You do not have credit reversal permission.", 403);
+          await lockPaymentSource(tx, credit.sourceLineId);
+        }
         const [latest] = await tx.select({ id: accountingCreditsTable.id }).from(accountingCreditsTable)
           .innerJoin(journalEntriesTable, eq(journalEntriesTable.id, accountingCreditsTable.journalEntryId))
           .where(and(eq(accountingCreditsTable.sourceLineId, credit.sourceLineId), eq(journalEntriesTable.status, "posted")))

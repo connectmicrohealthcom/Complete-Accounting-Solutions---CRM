@@ -1,15 +1,16 @@
 import { date, index, integer, numeric, serial, text, unique, uuid } from "drizzle-orm/pg-core";
-import { accountsTable, journalEntriesTable } from "./accounting";
+import { accountsTable, counterpartiesTable, journalEntriesTable } from "./accounting";
 import { casPrivateSchema } from "./sessions";
 
 export const prepaidKinds = ["deposit", "gift_card", "wallet", "package", "membership"] as const;
-export const prepaidMovements = ["use", "refund", "expiry"] as const;
+export const prepaidMovements = ["use", "refund", "expiry", "apply"] as const;
 
 export const accountingPrepaidBalancesTable = casPrivateSchema.table("accounting_prepaid_balances", {
   id: serial("id").primaryKey(),
   kind: text("kind", { enum: prepaidKinds }).notNull(),
   reference: text("reference").notNull(),
   customerName: text("customer_name").notNull(),
+  counterpartyId: integer("counterparty_id").references(() => counterpartiesTable.id),
   originalAmount: numeric("original_amount", { precision: 18, scale: 2 }).notNull(),
   liabilityAccountId: integer("liability_account_id").notNull().references(() => accountsTable.id),
   journalEntryId: integer("journal_entry_id").notNull().unique().references(() => journalEntriesTable.id),
