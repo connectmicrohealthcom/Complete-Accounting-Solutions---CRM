@@ -5,9 +5,10 @@ import { and, eq, count } from "drizzle-orm";
 import {
   db, pool, staffTable, organizationsTable, organizationMembershipsTable,
   organizationModulesTable, organizationFeaturesTable, organizationSettingsAuditTable,
-  appointmentsTable, organizationBookingsTable, organizationServiceCatalogTable, serviceCategoriesTable, servicesTable,
+  appointmentsTable, clientsTable, salesTable, organizationBookingsTable, organizationServiceCatalogTable, serviceCategoriesTable, servicesTable,
 } from "@workspace/db";
 import { rehearseServiceCatalogTransfer } from "./stage4-catalog-migration";
+import { rehearseAppointmentTransfer } from "./stage4-appointment-migration";
 
 const base = process.env.SMOKE_BASE_URL ?? "http://127.0.0.1:5001";
 const root = "/api/platform/organizations";
@@ -213,6 +214,80 @@ async function main() {
   }
   assert.equal((await db.select().from(organizationBookingsTable)).length, 6);
   console.log("STAGE4_SCOPED_BOOKINGS_PASS");
+
+  const legacyDate = new Date(Date.now() + 5 * 86_400_000).toISOString().slice(0, 10);
+  const [legacyClient] = await db.insert(clientsTable).values({ name: "Legacy appointment fixture", phone: "0500000038" }).returning();
+  const migrationBase = {
+    date: legacyDate, clientId: legacyClient.id, serviceId: firstService.id, staffId: first.id, status: "confirmed" as const,
+    startTime: "14:00", endTime: "15:00", totalPrice: "120.30",
+  };
+  const [scheduled, colliding, cancelled, completed, online, paymentLinked, wrongStaff, wrongService, invalidTime] =
+    await db.insert(appointmentsTable).values([
+      migrationBase,
+      { ...migrationBase, startTime: "14:45", endTime: "15:15" },
+      { ...migrationBase, startTime: "11:00", endTime: "11:30", status: "cancelled" },
+      { ...migrationBase, startTime: "11:00", endTime: "11:30", status: "completed" },
+      { ...migrationBase, bookingSource: "online" },
+      migrationBase,
+      { ...migrationBase, staffId: second.id },
+      { ...migrationBase, serviceId: thirdService.id },
+      { ...migrationBase, date: "2026-02-30" },
+    ]).returning();
+  await db.insert(salesTable).values({
+    appointmentId: paymentLinked.id, clientId: legacyClient.id, staffId: first.id, subtotal: "120.30", total: "120.30", paymentMethod: "cash",
+  });
+  const migration = { organizationSlug: alpha.slug, appointmentIds: [scheduled.id, cancelled.id, completed.id] };
+  const preview = await rehearseAppointmentTransfer({ ...migration, mode: "preview" });
+  assert.deepEqual(preview.ready, [scheduled.id, cancelled.id, completed.id]);
+  assert.deepEqual(preview.imported, []);
+  assert.equal(preview.canApply, true);
+  const rejectedBatch = await rehearseAppointmentTransfer({
+    organizationSlug: alpha.slug,
+    appointmentIds: [scheduled.id, colliding.id, online.id, paymentLinked.id, wrongStaff.id, wrongService.id, invalidTime.id, 2147483647],
+    mode: "apply",
+  });
+  assert.equal(rejectedBatch.canApply, false);
+  assert.deepEqual(rejectedBatch.imported, []);
+  assert.deepEqual(new Map(rejectedBatch.blocked.map((row) => [row.id, row.reason])), new Map([
+    [colliding.id, "batch_conflict"], [online.id, "payment_or_online"], [paymentLinked.id, "payment_or_online"],
+    [wrongStaff.id, "staff_unmapped"], [wrongService.id, "service_unmapped"], [invalidTime.id, "invalid_time"], [2147483647, "missing"],
+  ]));
+  assert.equal((await db.select().from(organizationBookingsTable)).length, 6);
+  const transfers = await Promise.all(Array.from({ length: 2 }, () => rehearseAppointmentTransfer({ ...migration, mode: "apply" })));
+  assert.deepEqual(transfers.flatMap((result) => result.imported), migration.appointmentIds);
+  assert.deepEqual(transfers.flatMap((result) => result.alreadyImported), migration.appointmentIds);
+  const otherOrg = await rehearseAppointmentTransfer({ ...migration, organizationSlug: beta.slug, mode: "preview" });
+  assert.deepEqual(otherOrg.blocked.map(({ reason }) => reason), Array(3).fill("assigned_elsewhere"));
+  const existingConflict = await rehearseAppointmentTransfer({ organizationSlug: alpha.slug, appointmentIds: [colliding.id], mode: "preview" });
+  assert.deepEqual(existingConflict.blocked, [{ id: colliding.id, reason: "calendar_conflict" }]);
+
+  const migrationRange = `?from=${legacyDate}T00:00:00Z&to=${legacyDate}T23:59:00Z`;
+  const migrationBookings = await expectStatus<Array<Booking & { startsAt: string; sourceAppointmentId?: number }>>(
+    await request(alphaBookings + migrationRange, owner), 200,
+  );
+  assert.deepEqual(migrationBookings.map((row) => row.status).sort(), ["cancelled", "completed", "confirmed"]);
+  const scheduledCopy = migrationBookings.find((row) => row.status === "confirmed")!;
+  assert.equal(scheduledCopy.price, "120.30");
+  assert.equal(scheduledCopy.startsAt, `${legacyDate}T10:00:00.000Z`);
+  assert.equal(scheduledCopy.endsAt, `${legacyDate}T11:00:00.000Z`);
+  assert.equal(scheduledCopy.sourceAppointmentId, undefined);
+  const closedCopy = migrationBookings.find((row) => row.status === "completed")!;
+  await expectStatus(await request(`${alphaBookings}/${closedCopy.id}/cancel`, owner, "POST"), 409);
+  await expectStatus(await request(alphaBookings, owner, "POST", {
+    ...alphaInput, startsAt: `${legacyDate}T07:00:00Z`, requestKey: randomUUID(),
+  }), 201);
+  await expectStatus(await request(alphaBookings, owner, "POST", {
+    ...alphaInput, startsAt: `${legacyDate}T10:00:00Z`, requestKey: randomUUID(),
+  }), 409);
+  assert.deepEqual(await expectStatus(await request(betaBookings + migrationRange, admin), 200), []);
+  const cancelledTransfer = await expectStatus<Booking>(
+    await request(`${alphaBookings}/${scheduledCopy.id}/cancel`, owner, "POST"), 200,
+  );
+  assert.equal(cancelledTransfer.status, "cancelled");
+  const [original] = await db.select().from(appointmentsTable).where(eq(appointmentsTable.id, scheduled.id));
+  assert.equal(original.status, "confirmed");
+  assert.equal(original.startTime, "14:00");
+  console.log("STAGE4_APPOINTMENT_REHEARSAL_PASS");
 
   await db.update(organizationModulesTable).set({ enabled: false }).where(and(
     eq(organizationModulesTable.organizationId, beta.id), eq(organizationModulesTable.module, "salon"),

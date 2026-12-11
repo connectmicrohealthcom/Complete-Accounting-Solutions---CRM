@@ -1,10 +1,11 @@
 import { Router, type IRouter, type Response } from "express";
-import { and, eq, inArray, isNull, gt, lt, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, gt, lt } from "drizzle-orm";
 import { z } from "zod/v4";
 import {
   db, staffTable, organizationRoles, organizationBookingsTable as bookings,
   organizationMembershipsTable as memberships, organizationServiceCatalogTable as services,
 } from "@workspace/db";
+import { activeCalendarBookings, bookingOccupiesCalendar, lockStaffCalendar } from "../services/platform-calendar";
 import { canManageOrganization, hasSalonModule, organizationScope, organizationSlug, type PlatformTransaction } from "../services/platform-scope";
 
 const router: IRouter = Router();
@@ -38,16 +39,12 @@ async function bookingScope(tx: PlatformTransaction, staffId: number, slug: stri
   return { status: 200 as const, org };
 }
 
-async function lockStaffCalendar(tx: PlatformTransaction, organizationId: number, staffId: number) {
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`organization-booking:${organizationId}:${staffId}`}::text COLLATE "C", 0))`);
-}
-
 type BookingWriteResult = { status: 200 | 201; row: typeof bookings.$inferSelect }
   | { status: keyof typeof errors; message?: string };
 
 function bookingResponse(row: typeof bookings.$inferSelect) {
-  const { organizationId, requestKey, createdBy, cancelledBy, ...booking } = row;
-  return { ...booking, status: row.cancelledAt ? "cancelled" : "scheduled" };
+  const { organizationId, requestKey, createdBy, cancelledBy, sourceAppointmentId, sourceStatus, ...booking } = row;
+  return { ...booking, status: row.cancelledAt ? "cancelled" : sourceStatus ?? "scheduled" };
 }
 
 router.get(path, async (req, res) => {
@@ -109,7 +106,7 @@ router.post(path, async (req, res) => {
     if (!staff || !service || service.duration <= 0 || service.currency !== scope.org.currency) return { status: 409 as const };
     const endsAt = new Date(data.startsAt.getTime() + service.duration * 60_000);
     const [overlap] = await tx.select({ id: bookings.id }).from(bookings).where(and(
-      eq(bookings.organizationId, organizationId), eq(bookings.staffId, data.staffId), isNull(bookings.cancelledAt),
+      eq(bookings.organizationId, organizationId), eq(bookings.staffId, data.staffId), activeCalendarBookings(),
       lt(bookings.startsAt, endsAt), gt(bookings.endsAt, data.startsAt),
     )).limit(1);
     if (overlap) return { status: 409 as const, message: "That staff member already has a booking in this organization at that time." };
@@ -138,6 +135,7 @@ router.post(`${path}/:id/cancel`, async (req, res) => {
     const filter = and(eq(bookings.organizationId, scope.org.id), eq(bookings.id, bookingId.data));
     const [booking] = await tx.select().from(bookings).where(filter);
     if (!booking) return { status: 404 as const };
+    if (!bookingOccupiesCalendar(booking.sourceStatus)) return { status: 409 as const, message: "This historical appointment is already closed." };
     await lockStaffCalendar(tx, scope.org.id, booking.staffId);
     const [updated] = await tx.update(bookings).set({ cancelledAt: new Date(), cancelledBy: actor })
       .where(and(filter, isNull(bookings.cancelledAt))).returning();
@@ -146,7 +144,7 @@ router.post(`${path}/:id/cancel`, async (req, res) => {
     return prior ? { status: 200 as const, row: prior } : { status: 404 as const };
   });
   if ("row" in result) res.json(bookingResponse(result.row));
-  else sendError(res, result.status);
+  else sendError(res, result.status, result.message);
 });
 
 export default router;

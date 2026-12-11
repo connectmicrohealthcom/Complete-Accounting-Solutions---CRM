@@ -3,6 +3,7 @@ import { boolean, check, foreignKey, index, integer, jsonb, numeric, primaryKey,
 import { casPrivateSchema } from "./sessions";
 import { staffTable } from "./staff";
 import { servicesTable } from "./services";
+import { appointmentStatusEnum } from "./appointments";
 
 export const organizationRoles = ["owner", "manager", "member"] as const;
 export const platformModules = ["salon", "accounting", "crm"] as const;
@@ -76,6 +77,8 @@ export const organizationBookingsTable = casPrivateSchema.table("organization_bo
   serviceId: integer("service_id").notNull(),
   staffId: integer("staff_id").notNull(),
   requestKey: uuid("request_key").notNull(),
+  sourceAppointmentId: integer("source_appointment_id").unique(),
+  sourceStatus: text("source_status", { enum: appointmentStatusEnum.enumValues }),
   customerName: text("customer_name").notNull(),
   serviceName: text("service_name").notNull(),
   price: numeric("price", { precision: 10, scale: 2 }).notNull(),
@@ -101,4 +104,5 @@ export const organizationBookingsTable = casPrivateSchema.table("organization_bo
   index("organization_bookings_staff_start_idx").on(table.organizationId, table.staffId, table.startsAt),
   index("organization_bookings_start_idx").on(table.organizationId, table.startsAt),
   check("organization_bookings_valid_time", sql`${table.endsAt} > ${table.startsAt}`),
+  check("organization_bookings_source_pair", sql`(${table.sourceAppointmentId} IS NULL) = (${table.sourceStatus} IS NULL)`),
 ]);
