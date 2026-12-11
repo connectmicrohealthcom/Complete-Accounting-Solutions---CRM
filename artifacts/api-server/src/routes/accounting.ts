@@ -1,14 +1,22 @@
+import { createHash } from "node:crypto";
 import { Router, type IRouter } from "express";
 import { and, desc, eq, gte, inArray, lte, sql } from "drizzle-orm";
-import { db, accountingPaymentsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable } from "@workspace/db";
+import { db, salesTable, accountingCardSettlementLinesTable, accountingCreditsTable, accountingPaymentBatchesTable, accountingPaymentsTable, accountingPrepaidBalancesTable, accountingPrepaidMovementsTable, accountingRefundsTable, accountingStaffPayablesTable, accountingStaffPayoutsTable, accountsTable, accountingPeriodsTable, journalEntriesTable, journalLinesTable, taxCodesTable, bankAccountsTable, bankTransactionsTable, paymentAllocationsTable, counterpartiesTable, accountingAuditLogTable, staffTable, wagePaymentsTable } from "@workspace/db";
 import { audit, isCalendarDate, assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPeriodClosing, parseLedgerAmount, postSaleTx, postExpenseTx, ensureDefaultAccounts } from "../services/accounting";
 
-import { parseTaxRate } from "../services/document-vat";
+import { hasAccountingAccess, requireAccountingAccess } from "../services/accounting-access";
+import { formatMoney, parseTaxRate } from "../services/document-vat";
+import { restoreDirectGiftUse, restoreSalonServiceUse, salonDate } from "../services/salon-prepaid";
+import { restoreWalletCheckout } from "../services/wallet-checkout";
 import { previewOpeningBalances } from "../services/opening-balances";
 
-import { canApprovePayment, guardPaymentJournalReversal, lockPaymentSource, PaymentError, rejectLegacyControlAllocation } from "../services/accounting-payments";
+import { canApprovePayment, guardPaymentJournalReversal, lockPaymentSource, lockPaymentSources, openPaymentBalances, PaymentError, rejectLegacyControlAllocation } from "../services/accounting-payments";
 
 const router: IRouter = Router();
+
+function openingFingerprint(csv: string, date: string) {
+  return createHash("sha256").update(date).update("\0").update(csv).digest("hex");
+}
 
 function amount(value: unknown) { const n = Number(value); if (!Number.isFinite(n) || n < 0) throw new Error("INVALID_AMOUNT"); return n.toFixed(2); }
 function validateDate(value: unknown) { if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error("INVALID_DATE"); return value; }
@@ -47,6 +55,70 @@ router.post("/accounting/opening-balances/preview", async (req, res) => {
   }
 });
 
+router.post("/accounting/opening-balances/post", requireAccountingAccess("opening_balances"), async (req, res) => {
+  const { csv, entryDate, confirmed, requestKey } = req.body ?? {};
+  if (typeof csv !== "string" || Buffer.byteLength(csv, "utf8") > 48_000 ||
+      !isCalendarDate(entryDate) || confirmed !== true || typeof requestKey !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(requestKey)) {
+    res.status(400).json({ error: "Provide a reviewed CSV, an opening date and confirmation." });
+    return;
+  }
+
+  const actor = req.session.staffId!;
+  try {
+    const result = await db.transaction(async (tx) => {
+      await lockPeriodClosing(tx);
+      const [prior] = await tx.select().from(journalEntriesTable)
+        .where(and(eq(journalEntriesTable.referenceType, "opening_balance"), sql`${journalEntriesTable.reversalOfId} IS NULL`)).limit(1);
+      if (prior) {
+        const [log] = await tx.select({ afterData: accountingAuditLogTable.afterData }).from(accountingAuditLogTable)
+          .where(and(eq(accountingAuditLogTable.entityId, prior.id), eq(accountingAuditLogTable.entityType, "opening_balance"),
+            eq(accountingAuditLogTable.action, "post"))).limit(1);
+        const replay = log?.afterData ? JSON.parse(log.afterData) as { requestKey?: string; fingerprint?: string } : null;
+        if (prior.createdBy === actor && replay?.requestKey === requestKey &&
+            replay.fingerprint === openingFingerprint(csv, entryDate)) return { status: 200, body: prior };
+        return { status: 409, body: { error: "Opening balances were already posted. Use an adjustment journal for corrections." } };
+      }
+
+      await assertOpenPeriod(tx, entryDate);
+      const [history] = await tx.select({ id: journalEntriesTable.id }).from(journalEntriesTable)
+        .where(and(lte(journalEntriesTable.entryDate, entryDate), inArray(journalEntriesTable.status, ["posted", "reversed"]))).limit(1);
+      if (history) return { status: 409, body: { error: "CAS already has postings on or before this date. Reconcile them with the accountant before cutover." } };
+
+      const accounts = await tx.select().from(accountsTable).for("share");
+      let preview;
+      try {
+        preview = previewOpeningBalances(csv, accounts);
+      } catch (error) {
+        if (!(error instanceof Error)) throw error;
+        return { status: 400, body: { error: error.message } };
+      }
+      if (!preview.balanced || preview.rows.length < 2) {
+        return { status: 400, body: { error: "Post a balanced CSV with at least two valid rows." } };
+      }
+      if (preview.rows.some((row) => (row.code === "1100" && (Number(row.debit) === 0 || !row.detail)) ||
+          (row.code === "2000" && (Number(row.credit) === 0 || !row.detail)))) {
+        return { status: 400, body: { error: "List each unpaid invoice as a receivable debit and each unpaid bill as a payable credit. Include the party and document reference in the detail column." } };
+      }
+
+      const accountIds = new Map(accounts.map(({ code, id }) => [code, id]));
+      const [entry] = await tx.insert(journalEntriesTable).values({
+        entryDate, description: "Opening balances", source: "opening_balance", referenceType: "opening_balance", createdBy: actor,
+      }).returning();
+      const lines = preview.rows.map(({ code, debit, credit, name, detail }) => ({
+        journalEntryId: entry.id, accountId: accountIds.get(code)!, debit, credit, description: detail || name,
+      }));
+      await tx.insert(journalLinesTable).values(lines);
+      await audit(tx, "post", "opening_balance", entry.id, null, { entry, lines, requestKey, fingerprint: openingFingerprint(csv, entryDate) }, actor);
+      return { status: 201, body: entry };
+    });
+    res.status(result.status).json(result.body);
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "ACCOUNTING_PERIOD_CLOSED") throw error;
+    res.status(409).json({ error: CLOSED_PERIOD_MESSAGE });
+  }
+});
+
 router.get("/accounting/journals", async (req,res) => {
   const { from, to, status } = req.query as Record<string,string>;
   const conditions:any[]=[];
@@ -58,7 +130,7 @@ router.get("/accounting/journals", async (req,res) => {
   res.json(result);
 });
 
-router.post("/accounting/journals", async (req,res) => {
+router.post("/accounting/journals", requireAccountingAccess("post_manual_journals"), async (req,res) => {
   const { entryDate, description, lines, source="manual" }=req.body;
   try{
     const date=validateDate(entryDate);
@@ -123,6 +195,77 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       const [original]=await tx.select().from(journalEntriesTable).where(eq(journalEntriesTable.id,id)).for("update");
       if(!original || original.status!=="posted") throw new Error("JOURNAL_NOT_POSTED");
       const actor = req.session.staffId!;
+      if (original.referenceType === null && !await hasAccountingAccess(tx, req, "reverse_manual_journals")) {
+        throw new PaymentError("You do not have manual journal reversal permission.", 403);
+      }
+      const [settlement] = await tx.select({ id: accountingCardSettlementLinesTable.journalEntryId })
+        .from(accountingCardSettlementLinesTable)
+        .innerJoin(journalLinesTable, eq(journalLinesTable.id, accountingCardSettlementLinesTable.receiptLineId))
+        .innerJoin(journalEntriesTable, eq(journalEntriesTable.id, accountingCardSettlementLinesTable.journalEntryId))
+        .where(and(eq(journalLinesTable.journalEntryId, id), eq(journalEntriesTable.status, "posted"))).limit(1);
+      if (settlement) throw new PaymentError("Reverse the card payout before reversing this receipt.");
+      if (original.referenceType === "accounting_card_settlement" && !await hasAccountingAccess(tx, req, "settle_card_payouts")) {
+        throw new PaymentError("You do not have card payout permission.", 403);
+      }
+      let staffPayout: typeof accountingStaffPayoutsTable.$inferSelect | undefined;
+      if (original.referenceType === "accounting_staff_payable" || original.referenceType === "accounting_staff_payout") {
+        if (!await hasAccountingAccess(tx, req, "manage_staff_payables")) throw new PaymentError("You do not have staff payout permission.", 403);
+        if (original.referenceType === "accounting_staff_payable") {
+          const [payable] = await tx.select({ staffId: accountingStaffPayablesTable.staffId }).from(accountingStaffPayablesTable)
+            .where(eq(accountingStaffPayablesTable.journalEntryId, id));
+          if (!payable) throw new PaymentError("Only the original staff payable can be reversed.");
+          await tx.select({ id: staffTable.id }).from(staffTable).where(eq(staffTable.id, payable.staffId)).for("update");
+          const [current] = await tx.select().from(accountingStaffPayablesTable).where(eq(accountingStaffPayablesTable.journalEntryId, id));
+          if (current.payoutJournalId !== null) throw new PaymentError("Reverse the payout before reversing its payable.");
+        } else {
+          const [payout] = await tx.select().from(accountingStaffPayoutsTable).where(eq(accountingStaffPayoutsTable.journalEntryId, id));
+          if (!payout) throw new PaymentError("Only the original staff payout can be reversed.");
+          await tx.select({ id: staffTable.id }).from(staffTable).where(eq(staffTable.id, payout.staffId)).for("update");
+          staffPayout = payout;
+        }
+      }
+      const salonServiceUse = original.referenceType === "salon_package_use" || original.referenceType === "salon_membership_use";
+      const directGiftUse = original.referenceType === "salon_gift_card_use";
+      const [sale] = original.referenceType === "sale" ? await tx.select({ id: salesTable.id, method: salesTable.paymentMethod })
+        .from(salesTable).where(eq(salesTable.id, original.referenceId ?? 0)) : [];
+      const walletCheckout = sale?.method === "wallet";
+      if (walletCheckout && original.reversalOfId !== null) throw new PaymentError("Only the original wallet sale can be reversed.");
+      if ((salonServiceUse || directGiftUse || walletCheckout) && !await hasAccountingAccess(tx, req, "manage_prepaid_balances")) {
+        throw new PaymentError("You do not have prepaid ledger permission.", 403);
+      }
+      const [managedUse] = original.referenceType === "sale" ? await tx.select({ id: accountingPrepaidMovementsTable.id })
+        .from(accountingPrepaidMovementsTable).where(eq(accountingPrepaidMovementsTable.journalEntryId, id)).limit(1) : [];
+      if (original.referenceType === "salon_prepaid_use" || (managedUse && !walletCheckout)) {
+        throw new PaymentError("A salon service use cannot be reversed from the journal alone.");
+      }
+      if (original.referenceType === "salon_prepaid_receipt" || original.referenceType === "accounting_prepaid_balance" || original.referenceType === "accounting_prepaid_movement") {
+        const [gift] = await tx.select({ id: accountingPrepaidBalancesTable.id }).from(accountingPrepaidBalancesTable)
+          .where(and(eq(accountingPrepaidBalancesTable.kind, "gift_card"),
+            sql`${accountingPrepaidBalancesTable.operationalSaleId} IS NOT NULL`,
+            original.referenceType === "salon_prepaid_receipt"
+              ? eq(accountingPrepaidBalancesTable.journalEntryId, id)
+              : eq(accountingPrepaidBalancesTable.id, original.referenceId ?? 0),
+          ));
+        if (gift) throw new PaymentError("The gift-card wallet and ledger must be corrected together.");
+        if (!await hasAccountingAccess(tx, req, "manage_prepaid_balances")) throw new PaymentError("You do not have prepaid ledger permission.", 403);
+        if (original.referenceType !== "accounting_prepaid_movement") {
+          const [balance] = await tx.select({ id: accountingPrepaidBalancesTable.id }).from(accountingPrepaidBalancesTable)
+            .where(eq(accountingPrepaidBalancesTable.journalEntryId, id));
+          if (!balance) throw new PaymentError("Only the original prepaid journal can be reversed.");
+          const [movement] = await tx.select({ id: accountingPrepaidMovementsTable.id }).from(accountingPrepaidMovementsTable)
+            .innerJoin(journalEntriesTable, eq(journalEntriesTable.id, accountingPrepaidMovementsTable.journalEntryId))
+            .where(and(eq(accountingPrepaidMovementsTable.balanceId, balance.id), eq(journalEntriesTable.status, "posted"))).limit(1);
+          if (movement) throw new PaymentError("Reverse the related prepaid changes before reversing the receipt.");
+        } else {
+          const [balance] = await tx.select({ journalId: accountingPrepaidBalancesTable.journalEntryId }).from(accountingPrepaidBalancesTable)
+            .innerJoin(accountingPrepaidMovementsTable, eq(accountingPrepaidMovementsTable.balanceId, accountingPrepaidBalancesTable.id))
+            .where(eq(accountingPrepaidMovementsTable.journalEntryId, id));
+          if (!balance) throw new PaymentError("Only the original prepaid change can be reversed.");
+          await tx.select({ id: journalEntriesTable.id }).from(journalEntriesTable)
+            .where(eq(journalEntriesTable.id, balance.journalId)).for("update");
+        }
+      }
+      let linkedBatchId: number | undefined;
       let linkedPayment: typeof accountingPaymentsTable.$inferSelect | undefined;
       if (original.referenceType === "accounting_payment") {
         const [payment] = await tx.select().from(accountingPaymentsTable)
@@ -130,10 +273,66 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
         if (!payment || payment.status !== "approved") throw new PaymentError("Only the original approved payment journal can be reversed.");
         if (!await canApprovePayment(tx, actor, req.session.role)) throw new PaymentError("You do not have payment approval permission.", 403);
         await lockPaymentSource(tx, payment.sourceLineId);
+        const [refund] = await tx.select({ id: accountingRefundsTable.id }).from(accountingRefundsTable)
+          .innerJoin(journalEntriesTable, eq(journalEntriesTable.id, accountingRefundsTable.journalEntryId))
+          .where(and(eq(accountingRefundsTable.paymentId, payment.id), eq(journalEntriesTable.status, "posted"))).limit(1);
+        if (refund) throw new PaymentError("Reverse the recorded refunds before reversing this payment.");
         linkedPayment = payment;
+      } else if (original.referenceType === "accounting_payment_batch") {
+        if (!await canApprovePayment(tx, actor, req.session.role)) throw new PaymentError("You do not have payment approval permission.", 403);
+        const [batch] = await tx.select({ id: accountingPaymentBatchesTable.id }).from(accountingPaymentBatchesTable)
+          .where(eq(accountingPaymentBatchesTable.postingId, id));
+        if (!batch) throw new PaymentError("Only the original split payment journal can be reversed.");
+        const allocations = await tx.select().from(accountingPaymentsTable).where(eq(accountingPaymentsTable.batchId, batch.id));
+        if (!allocations.length || allocations.some((item) => item.status !== "approved")) {
+          throw new PaymentError("Only approved split payments can be reversed.");
+        }
+        await lockPaymentSources(tx, allocations.map((item) => item.sourceLineId));
+        const [refund] = await tx.select({ id: accountingRefundsTable.id }).from(accountingRefundsTable)
+          .innerJoin(journalEntriesTable, eq(journalEntriesTable.id, accountingRefundsTable.journalEntryId))
+          .where(and(inArray(accountingRefundsTable.paymentId, allocations.map((item) => item.id)), eq(journalEntriesTable.status, "posted"))).limit(1);
+        if (refund) throw new PaymentError("Reverse the recorded refunds before reversing this payment.");
+        linkedBatchId = batch.id;
+      } else if (original.referenceType === "accounting_refund") {
+        if (!await canApprovePayment(tx, actor, req.session.role)) throw new PaymentError("You do not have refund reversal permission.", 403);
+        const [record] = await tx.select({ refund: accountingRefundsTable, sourceLineId: accountingPaymentsTable.sourceLineId })
+          .from(accountingRefundsTable).innerJoin(accountingPaymentsTable, eq(accountingPaymentsTable.id, accountingRefundsTable.paymentId))
+          .where(eq(accountingRefundsTable.journalEntryId, id));
+        if (!record) throw new PaymentError("Only the original refund journal can be reversed.");
+        await lockPaymentSource(tx, record.sourceLineId);
+        const [balance] = await openPaymentBalances(tx, record.sourceLineId);
+        const available = parseLedgerAmount(balance?.available);
+        if (!balance || !available || available.minorUnits < parseLedgerAmount(record.refund.amount)!.minorUnits) {
+          throw new PaymentError("Resolve the newer payments or credits on this balance before reversing the refund.");
+        }
+      } else if (original.referenceType === "accounting_credit") {
+        const [credit] = await tx.select().from(accountingCreditsTable).where(eq(accountingCreditsTable.journalEntryId, id));
+        if (!credit) throw new PaymentError("Only the original credit journal can be reversed.");
+        if (credit.purpose === "prepaid_application") {
+          if (!await hasAccountingAccess(tx, req, "manage_prepaid_balances")) throw new PaymentError("You do not have prepaid ledger permission.", 403);
+          const [source] = await tx.select({ prepaidJournalId: accountingPrepaidBalancesTable.journalEntryId, invoiceJournalId: journalLinesTable.journalEntryId })
+            .from(accountingPrepaidMovementsTable)
+            .innerJoin(accountingPrepaidBalancesTable, eq(accountingPrepaidBalancesTable.id, accountingPrepaidMovementsTable.balanceId))
+            .innerJoin(journalLinesTable, eq(journalLinesTable.id, credit.sourceLineId))
+            .where(eq(accountingPrepaidMovementsTable.journalEntryId, id));
+          if (!source) throw new PaymentError("The linked deposit is missing.");
+          await tx.select({ id: journalEntriesTable.id }).from(journalEntriesTable)
+            .where(inArray(journalEntriesTable.id, [source.prepaidJournalId, source.invoiceJournalId])).orderBy(journalEntriesTable.id).for("update");
+        } else {
+          if (!await hasAccountingAccess(tx, req, "reverse_documents")) throw new PaymentError("You do not have credit reversal permission.", 403);
+          await lockPaymentSource(tx, credit.sourceLineId);
+        }
+        const [latest] = await tx.select({ id: accountingCreditsTable.id }).from(accountingCreditsTable)
+          .innerJoin(journalEntriesTable, eq(journalEntriesTable.id, accountingCreditsTable.journalEntryId))
+          .where(and(eq(accountingCreditsTable.sourceLineId, credit.sourceLineId), eq(journalEntriesTable.status, "posted")))
+          .orderBy(desc(accountingCreditsTable.id)).limit(1);
+        if (latest?.id !== credit.id) throw new PaymentError("Reverse the more recent credits before reversing this one.");
       } else {
-        if (original.referenceType === "accounting_document" && req.session.role !== "admin") {
-          throw new PaymentError("An administrator must reverse a posted document.", 403);
+        if (original.referenceType === "accounting_document" && !await hasAccountingAccess(tx, req, "reverse_documents")) {
+          throw new PaymentError("You do not have document reversal permission.", 403);
+        }
+        if (original.referenceType === "opening_balance" && req.session.role !== "admin") {
+          throw new PaymentError("An administrator must reverse an opening balance journal.", 403);
         }
         await guardPaymentJournalReversal(tx, id);
       }
@@ -142,7 +341,13 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
         WHERE line.journal_entry_id = ${id} AND bank.reconciliation_status = 'reconciled' LIMIT 1
       `);
       if (matched.rows.length) throw new PaymentError("Remove the bank match before reversing this journal.");
-      const entryDate = new Date().toISOString().slice(0, 10);
+      const now = new Date();
+      const entryDate = salonServiceUse || directGiftUse || walletCheckout || ["accounting_credit", "accounting_refund", "accounting_card_settlement", "accounting_staff_payable", "accounting_staff_payout", "accounting_prepaid_balance", "accounting_prepaid_movement"].includes(original.referenceType ?? "")
+        ? salonDate(now)
+        : now.toISOString().slice(0, 10);
+      if (salonServiceUse) await restoreSalonServiceUse(tx, original, actor);
+      if (directGiftUse) await restoreDirectGiftUse(tx, original, actor);
+      if (walletCheckout) await restoreWalletCheckout(tx, sale.id, id, actor, entryDate, now);
       await assertOpenPeriod(tx, entryDate);
       const lines=await tx.select().from(journalLinesTable).where(eq(journalLinesTable.journalEntryId,id));
       const [reversal]=await tx.insert(journalEntriesTable).values({
@@ -155,6 +360,22 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
         const [updated] = await tx.update(accountingPaymentsTable).set({ status: "reversed" })
           .where(eq(accountingPaymentsTable.id, linkedPayment.id)).returning();
         await audit(tx, "reverse", "accounting_payment", linkedPayment.id, linkedPayment, updated, actor);
+      }
+      if (linkedBatchId !== undefined) {
+        await tx.update(accountingPaymentsTable).set({ status: "reversed" }).where(eq(accountingPaymentsTable.batchId, linkedBatchId));
+        await audit(tx, "reverse", "accounting_payment_batch", linkedBatchId, { status: "approved" }, { status: "reversed" }, actor);
+      }
+      if (staffPayout) {
+        await tx.update(accountingStaffPayablesTable).set({ payoutJournalId: null }).where(eq(accountingStaffPayablesTable.payoutJournalId, id));
+        if (staffPayout.wagePaymentId !== null) {
+          const [wage] = await tx.select().from(wagePaymentsTable).where(eq(wagePaymentsTable.id, staffPayout.wagePaymentId));
+          await tx.insert(wagePaymentsTable).values({
+            staffId: wage.staffId, periodFrom: wage.periodFrom, periodTo: wage.periodTo, paymentDate: entryDate,
+            paymentMethod: wage.paymentMethod, amount: formatMoney(-parseLedgerAmount(wage.amount)!.minorUnits),
+            notes: `Reversal of accounting payout journal #${id}`,
+          });
+        }
+        await audit(tx, "reverse", "accounting_staff_payout", staffPayout.id, staffPayout, { reversalId: reversal.id }, actor);
       }
       await audit(tx,"reverse","journal_entry",id,original,reversal,(req as any).session?.staffId);
       return reversal;
@@ -215,11 +436,7 @@ router.get("/accounting/tax-codes", async(_req,res)=>{
   res.json(await db.select().from(taxCodesTable).orderBy(taxCodesTable.code));
 });
 
-router.post("/accounting/tax-codes", async (req, res) => {
-  if (req.session.role !== "admin") {
-    res.status(403).json({ error: "An administrator must configure VAT codes." });
-    return;
-  }
+router.post("/accounting/tax-codes", requireAccountingAccess("manage_vat"), async (req, res) => {
   const { code, name, rate, outputAccountId, inputAccountId } = req.body ?? {};
   if (typeof code !== "string" || !/^[A-Z0-9_]{1,20}$/.test(code) || typeof name !== "string" ||
       !name.trim() || name.length > 80 || typeof rate !== "string" || parseTaxRate(rate) === null ||
@@ -265,7 +482,7 @@ router.get("/accounting/periods", async (_req, res) => {
   res.json(await db.select().from(accountingPeriodsTable).orderBy(desc(accountingPeriodsTable.startDate)));
 });
 
-router.post("/accounting/periods/:id/close", async (req, res) => {
+router.post("/accounting/periods/:id/close", requireAccountingAccess("close_periods"), async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id < 1 || id > 2147483647) {
     res.status(400).json({ error: "Invalid accounting period." });
@@ -304,11 +521,7 @@ router.post("/accounting/periods/:id/close", async (req, res) => {
   res.status(result.status).json(result.body);
 });
 
-router.post("/accounting/periods/:id/reopen", async (req, res) => {
-  if (req.session.role !== "admin") {
-    res.status(403).json({ error: "An administrator must reopen this accounting period." });
-    return;
-  }
+router.post("/accounting/periods/:id/reopen", requireAccountingAccess("reopen_periods"), async (req, res) => {
   const id = bankId(req.params.id);
   const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
   if (!id || !reason || reason.length > 240) {
@@ -335,7 +548,7 @@ function bankId(value: unknown) {
   return Number.isInteger(id) && id > 0 && id <= 2147483647 ? id : null;
 }
 
-router.post("/accounting/bank-accounts", async (req, res) => {
+router.post("/accounting/bank-accounts", requireAccountingAccess("manage_bank_accounts"), async (req, res) => {
   const { name, accountId: rawId, currency = "AED" } = req.body ?? {};
   const accountId = bankId(rawId);
   if (!accountId || typeof name !== "string" || !name.trim() || name.trim().length > 100 || currency !== "AED") {
@@ -361,7 +574,7 @@ router.get("/accounting/bank-accounts", async (_req, res) => {
   res.json(await db.select().from(bankAccountsTable).orderBy(bankAccountsTable.name));
 });
 
-router.post("/accounting/bank-transactions", async (req, res) => {
+router.post("/accounting/bank-transactions", requireAccountingAccess("record_bank_transactions"), async (req, res) => {
   const { bankAccountId: rawId, transactionDate, description, amount: rawAmount, direction = "deposit", reference } = req.body ?? {};
   const bankAccountId = bankId(rawId);
   const deposit = parseLedgerAmount(rawAmount);
@@ -425,7 +638,7 @@ router.get("/accounting/bank-transactions/:id/matches", async (req, res) => {
   res.json(result.rows);
 });
 
-router.post("/accounting/bank-transactions/:id/reconcile", async (req, res) => {
+router.post("/accounting/bank-transactions/:id/reconcile", requireAccountingAccess("manage_bank_matches"), async (req, res) => {
   const id = bankId(req.params.id);
   const lineId = bankId(req.body?.journalLineId);
   if (!id || !lineId) { res.status(400).json({ error: "Choose a bank transaction and a journal line." }); return; }
@@ -466,7 +679,7 @@ router.post("/accounting/bank-transactions/:id/reconcile", async (req, res) => {
   res.status(result.code).json(result.body);
 });
 
-router.post("/accounting/bank-transactions/:id/unmatch", async (req, res) => {
+router.post("/accounting/bank-transactions/:id/unmatch", requireAccountingAccess("manage_bank_matches"), async (req, res) => {
   const id = bankId(req.params.id);
   if (!id) { res.status(400).json({ error: "Invalid bank transaction." }); return; }
   const row = await db.transaction(async (tx) => {

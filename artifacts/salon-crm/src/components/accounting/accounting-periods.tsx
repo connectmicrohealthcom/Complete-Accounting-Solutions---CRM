@@ -20,10 +20,11 @@ type Period = {
 const periodsKey = ["accounting", "periods"] as const;
 
 export function AccountingPeriods({
-  request, isAdmin,
+  request, canReopen, canClose,
 }: {
   request: <T>(path: string, options?: RequestInit) => Promise<T>;
-  isAdmin: boolean;
+  canReopen: boolean;
+  canClose: boolean;
 }) {
   const queryClient = useQueryClient();
   const [closing, setClosing] = useState<Period | null>(null);
@@ -114,7 +115,7 @@ export function AccountingPeriods({
           {period.status === "closed" ? (
             <div className="flex items-center gap-3">
               <span className="text-sm font-medium">Closed</span>
-              {isAdmin && <AlertDialog open={reopening?.id === period.id} onOpenChange={(open) => {
+              {canReopen && <AlertDialog open={reopening?.id === period.id} onOpenChange={(open) => {
                 if (reopen.isPending) return;
                 reopen.reset();
                 setReopening(open ? period : null);
@@ -141,7 +142,7 @@ export function AccountingPeriods({
                 </AlertDialogContent>
               </AlertDialog>}
             </div>
-          ) : (
+          ) : canClose ? (
             <AlertDialog
               open={closing?.id === period.id}
               onOpenChange={(open) => {
@@ -169,7 +170,7 @@ export function AccountingPeriods({
                 </AlertDialogFooter>
               </AlertDialogContent>
             </AlertDialog>
-          )}
+          ) : <span className="text-sm font-medium">Open</span>}
         </div>
       ))}
     </section>

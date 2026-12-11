@@ -1,5 +1,5 @@
 import { Router, type IRouter } from "express";
-import { eq, gte, lte, and, sql, desc } from "drizzle-orm";
+import { eq, gte, lte, and, sql, desc, isNull } from "drizzle-orm";
 import { db, appointmentsTable, clientsTable, salesTable, productsTable, saleItemsTable, servicesTable, staffTable } from "@workspace/db";
 import { GetRevenueChartQueryParams } from "@workspace/api-zod";
 
@@ -19,8 +19,8 @@ router.get("/dashboard/summary", async (_req, res): Promise<void> => {
   ] = await Promise.all([
     db.select().from(appointmentsTable).where(eq(appointmentsTable.date, today)),
     db.select({ count: sql<number>`count(*)` }).from(clientsTable),
-    db.select().from(salesTable).where(gte(salesTable.createdAt, new Date(monthStart))),
-    db.select().from(salesTable).where(gte(salesTable.createdAt, new Date(today))),
+    db.select().from(salesTable).where(and(gte(salesTable.createdAt, new Date(monthStart)), isNull(salesTable.voidedAt))),
+    db.select().from(salesTable).where(and(gte(salesTable.createdAt, new Date(today)), isNull(salesTable.voidedAt))),
     db.select().from(productsTable).where(sql`stock_quantity <= low_stock_threshold`),
     db.select({ count: sql<number>`count(*)` }).from(clientsTable).where(gte(clientsTable.createdAt, new Date(today))),
   ]);
@@ -47,7 +47,7 @@ router.get("/dashboard/revenue-chart", async (req, res): Promise<void> => {
   const query = GetRevenueChartQueryParams.safeParse(req.query);
   const period = query.data?.period ?? "week";
 
-  const sales = await db.select().from(salesTable).orderBy(salesTable.createdAt);
+  const sales = await db.select().from(salesTable).where(isNull(salesTable.voidedAt)).orderBy(salesTable.createdAt);
   const appts = await db.select().from(appointmentsTable);
 
   const points: { label: string; revenue: number; appointments: number }[] = [];

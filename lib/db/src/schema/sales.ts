@@ -21,6 +21,7 @@ export const salesTable = pgTable("sales", {
   total: numeric("total", { precision: 10, scale: 2 }).notNull(),
   paymentMethod: paymentMethodEnum("payment_method").notNull(),
   notes: text("notes"),
+  voidedAt: timestamp("voided_at", { withTimezone: true }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -35,7 +36,7 @@ export const saleItemsTable = pgTable("sale_items", {
   totalPrice: numeric("total_price", { precision: 10, scale: 2 }).notNull(),
 });
 
-export const insertSaleSchema = createInsertSchema(salesTable).omit({ id: true, createdAt: true });
+export const insertSaleSchema = createInsertSchema(salesTable).omit({ id: true, createdAt: true, voidedAt: true });
 export type InsertSale = z.infer<typeof insertSaleSchema>;
 export type Sale = typeof salesTable.$inferSelect;
 export type SaleItem = typeof saleItemsTable.$inferSelect;

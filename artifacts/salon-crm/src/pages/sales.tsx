@@ -46,12 +46,13 @@ const METHOD_LABELS: Record<string, string> = {
   card: "Card",
   bank_transfer: "Bank Transfer",
   loyalty_points: "Loyalty Points",
+  wallet: "Wallet",
 };
 
 function exportSalesCSV(sales: any[]) {
   const rows = [
-    ["ID", "Date", "Client", "Staff", "Payment Method", "Subtotal", "Discount", "Total"],
-    ...sales.map(s => [s.id, s.createdAt, s.clientName || "Walk-in", s.staffName, s.paymentMethod, Number(s.subtotal).toFixed(2), Number(s.discount).toFixed(2), Number(s.total).toFixed(2)])
+    ["ID", "Date", "Client", "Staff", "Payment Method", "Subtotal", "Discount", "Total", "Status"],
+    ...sales.map(s => [s.id, s.createdAt, s.clientName || "Walk-in", s.staffName, s.paymentMethod, Number(s.subtotal).toFixed(2), Number(s.discount).toFixed(2), Number(s.total).toFixed(2), s.voidedAt ? "Reversed" : "Completed"])
   ];
   const csv = rows.map(row => row.map(v => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
   const blob = new Blob([csv], { type: "text/csv" });
@@ -128,7 +129,7 @@ export default function Sales() {
       data: {
         clientId: data.clientId ? parseInt(data.clientId) : undefined,
         staffId: parseInt(data.staffId),
-        paymentMethod: data.paymentMethod as "cash" | "card" | "bank_transfer" | "loyalty_points",
+        paymentMethod: data.paymentMethod as "cash" | "card" | "bank_transfer" | "loyalty_points" | "wallet",
         discount,
         notes: data.notes || undefined,
         items: items.map((i) => ({
@@ -187,7 +188,7 @@ export default function Sales() {
                 <SelectItem value="card">Card</SelectItem>
                 <SelectItem value="bank_transfer">Bank Transfer</SelectItem>
                 <SelectItem value="loyalty_points">Loyalty Points</SelectItem>
-                    <SelectItem value="wallet">Wallet</SelectItem>
+                <SelectItem value="wallet">Wallet</SelectItem>
               </SelectContent>
             </Select>
           </div>
@@ -218,6 +219,7 @@ export default function Sales() {
                     <tr key={sale.id} className="border-b transition-colors hover:bg-muted/50 cursor-pointer">
                       <td className="p-2 align-middle">
                         <div className="font-medium">#{sale.id.toString().padStart(6, "0")}</div>
+                        {sale.voidedAt && <Badge variant="secondary">Reversed</Badge>}
                         <div className="text-xs text-muted-foreground">{format(new Date(sale.createdAt), "MMM d, yyyy h:mm a")}</div>
                       </td>
                       <td className="p-2 align-middle font-medium">{sale.clientName || "Walk-in"}</td>
@@ -332,6 +334,7 @@ export default function Sales() {
                     <SelectItem value="card">Card</SelectItem>
                     <SelectItem value="bank_transfer">Bank Transfer</SelectItem>
                     <SelectItem value="loyalty_points">Loyalty Points</SelectItem>
+                    <SelectItem value="wallet">Wallet</SelectItem>
                   </SelectContent>
                 </Select>
               </div>

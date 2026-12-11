@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { CardPayout } from "./card-payout";
 import { Label } from "@/components/ui/label";
 
 type LedgerAccount = { id: number; code: string; name: string; type: string; isActive: boolean };
@@ -13,9 +14,14 @@ const key = ["accounting", "bank-reconciliation"] as const;
 const selectClass = "h-10 w-full rounded-md border border-input bg-background px-3 text-sm";
 const json = (body: object): RequestInit => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 
-export function BankReconciliation({ request, accounts }: {
+export function BankReconciliation({ request, accounts, canSettle, canMatch, canSetUp, canRecord, onLedgerChange }: {
   request: <T>(url: string, options?: RequestInit) => Promise<T>;
   accounts: LedgerAccount[];
+  canSettle: boolean;
+  canMatch: boolean;
+  canSetUp: boolean;
+  canRecord: boolean;
+  onLedgerChange: () => Promise<void>;
 }) {
   const client = useQueryClient();
   const [reviewId, setReviewId] = useState<number | null>(null);
@@ -51,7 +57,7 @@ export function BankReconciliation({ request, accounts }: {
   const mapped = accounts.filter((account) => account.isActive && account.type === "asset" && !["1000", "1010", "1100", "1200", "2110"].includes(account.code));
 
   return <section className="space-y-5" aria-label="Bank reconciliation">
-    <details className="rounded-xl border p-4">
+    {canSetUp && <details className="rounded-xl border p-4">
       <summary className="cursor-pointer font-semibold">Set up a bank account</summary>
       <form onSubmit={(event) => submit(event, addBank)} className="mt-4 space-y-3">
         <div className="grid gap-3 sm:grid-cols-2">
@@ -66,9 +72,9 @@ export function BankReconciliation({ request, accounts }: {
         {addBank.error && <p role="alert" className="text-destructive">{addBank.error.message}</p>}
         <Button type="submit" disabled={addBank.isPending}>Save bank account</Button>
       </form>
-    </details>
+    </details>}
 
-    <form onSubmit={(event) => submit(event, record)} className="space-y-3 rounded-xl border p-4">
+    {canRecord && <form onSubmit={(event) => submit(event, record)} className="space-y-3 rounded-xl border p-4">
       <h2 className="font-semibold">Record a bank transaction</h2>
       <fieldset disabled={record.isPending} className="grid gap-3 sm:grid-cols-2">
         <div className="space-y-1"><Label htmlFor="deposit-bank">Bank account</Label>
@@ -90,7 +96,7 @@ export function BankReconciliation({ request, accounts }: {
       </fieldset>
       {(record.error || banks.error) && <p role="alert" className="text-destructive">{(record.error ?? banks.error)?.message}</p>}
       <Button type="submit" disabled={record.isPending || !active.length}>Record transaction</Button>
-    </form>
+    </form>}
 
     <div className="space-y-3">
       <h2 className="font-semibold">Bank transactions</h2>
@@ -103,13 +109,15 @@ export function BankReconciliation({ request, accounts }: {
             <p className="font-medium">{deposit.description} · {deposit.amount.startsWith("-") ? "Withdrawal" : "Deposit"} · AED {deposit.amount.replace(/^-/, "")}</p>
             <p className="text-sm text-muted-foreground">{deposit.transactionDate} · {banks.data?.find((bank) => bank.id === deposit.bankAccountId)?.name ?? "Bank account"}{deposit.reference && ` · ${deposit.reference}`}</p>
           </div>
-          {deposit.reconciliationStatus === "reconciled" ? (
+          {canMatch && (deposit.reconciliationStatus === "reconciled" ? (
             <Button variant="outline" disabled={decide.isPending} onClick={() => { setReviewId(deposit.id); decide.mutate({ id: deposit.id }); }}>Remove confirmed match</Button>
           ) : (
             <Button variant="outline" disabled={decide.isPending} onClick={() => { decide.reset(); setSelectedLine(""); setReviewId(reviewId === deposit.id ? null : deposit.id); }}>Review matches</Button>
-          )}
+          ))}
         </div>
         <p className="text-sm">{deposit.reconciliationStatus === "reconciled" ? `Matched · Journal line #${deposit.matchedJournalLineId}` : "Unmatched"}</p>
+        {canSettle && !deposit.amount.startsWith("-") && <CardPayout deposit={deposit} accounts={accounts}
+          request={request} onLedgerChange={onLedgerChange} />}
         {reviewId === deposit.id && decide.error && <p role="alert" className="text-destructive">{decide.error.message}</p>}
         {reviewId === deposit.id && deposit.reconciliationStatus === "unreconciled" && (
           <div className="space-y-2">

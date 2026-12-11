@@ -3,6 +3,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { blankVat, VatPartyDefaults, vatPartyKey, vatPartyRoute, type VatParty } from "./vat-party-defaults";
+import { EInvoiceTest } from "./einvoice-test";
+import { DocumentCredits } from "./document-credits";
 
 type Kind = "customer_invoice" | "supplier_bill";
 type Line = { description: string; amount: string };
@@ -12,6 +15,7 @@ type Draft = {
   kind: Kind;
   heading: string;
   partyName: string;
+  counterpartyId: number | null;
   reference: string | null;
   documentDate: string;
   dueDate: string | null;
@@ -35,15 +39,25 @@ const labels = { customer_invoice: "Customer invoice", supplier_bill: "Supplier 
 const blankLine = { description: "", amount: "" };
 
 export function AccountingDocumentDrafts({
-  request, accounts, isAdmin, onLedgerChange,
+  request, accounts, canPost, canCredit, canReverse, canWriteOff, canManageVat, onLedgerChange,
 }: {
   request: <T>(url: string, options?: RequestInit) => Promise<T>;
   accounts: Account[];
-  isAdmin: boolean;
+  canPost: boolean;
+  canCredit: boolean;
+  canReverse: boolean;
+  canWriteOff: boolean;
+  canManageVat: boolean;
   onLedgerChange: () => Promise<void>;
 }) {
   const client = useQueryClient();
   const query = useQuery({ queryKey: cacheKey, queryFn: () => request<Draft[]>(route) });
+  const partyQuery = useQuery({ queryKey: vatPartyKey, queryFn: () => request<VatParty[]>(vatPartyRoute) });
+  const invoiceTest = useQuery({
+    queryKey: ["accounting", "einvoice-test"],
+    queryFn: () => request<{ enabled: boolean }>("/api/accounting/einvoice-test"),
+    enabled: canPost,
+  });
   const taxQuery = useQuery({ queryKey: taxKey, queryFn: () => request<TaxCode[]>(taxRoute) });
   const addTax = useMutation({
     mutationFn: (fields: Record<string, FormDataEntryValue>) => request<TaxCode>(taxRoute, {
@@ -54,6 +68,9 @@ export function AccountingDocumentDrafts({
   });
   const [editing, setEditing] = useState<Draft | null>(null);
   const [kind, setKind] = useState<Kind>("customer_invoice");
+  const [partyId, setPartyId] = useState<number | null>(null);
+  const [partyName, setPartyName] = useState("");
+  const [vat, setVat] = useState(blankVat);
   const [lines, setLines] = useState<Line[]>([blankLine]);
   const [posting, setPosting] = useState<Draft | null>(null);
   const post = useMutation({
@@ -85,6 +102,9 @@ export function AccountingDocumentDrafts({
   function load(draft: Draft | null) {
     setEditing(draft);
     setKind(draft?.kind ?? "customer_invoice");
+    setPartyId(draft?.counterpartyId ?? null);
+    setPartyName(draft?.partyName ?? "");
+    setVat(draft ? { taxCodeId: draft.taxCodeId, taxMode: draft.taxMode, roundVat: draft.roundVat } : blankVat);
     setLines(draft?.lines ?? [blankLine]);
     requestKey.current = null;
   }
@@ -93,7 +113,16 @@ export function AccountingDocumentDrafts({
     event.preventDefault();
     const fields = Object.fromEntries(new FormData(event.currentTarget));
     requestKey.current ??= crypto.randomUUID();
-    save.mutate({ ...fields, taxCodeId: Number(fields.taxCodeId) || null, roundVat: fields.roundVat === "on", kind, lines, version: editing?.version, requestKey: requestKey.current });
+    save.mutate({ ...fields, ...vat, partyName, counterpartyId: partyId, kind, lines, version: editing?.version, requestKey: requestKey.current });
+  }
+
+  function selectParty(id: number | null) {
+    const party = partyQuery.data?.find((entry) => entry.id === id);
+    setPartyId(party?.id ?? null);
+    if (party) {
+      setPartyName(party.name);
+      setVat(party.preset ?? blankVat);
+    }
   }
 
   function changeLine(index: number, field: keyof Line, value: string) {
@@ -117,7 +146,14 @@ export function AccountingDocumentDrafts({
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1">
               <Label htmlFor="document-kind">Document type</Label>
-              <select id="document-kind" className={selectClass} value={kind} onChange={(e) => setKind(e.target.value === "supplier_bill" ? "supplier_bill" : "customer_invoice")}>
+              <select id="document-kind" className={selectClass} value={kind} onChange={(e) => {
+                setKind(e.target.value === "supplier_bill" ? "supplier_bill" : "customer_invoice");
+                if (partyId !== null) {
+                  setPartyId(null);
+                  setPartyName("");
+                  setVat(blankVat);
+                }
+              }}>
                 <option value="customer_invoice">Customer invoice</option>
                 <option value="supplier_bill">Supplier bill</option>
               </select>
@@ -127,8 +163,18 @@ export function AccountingDocumentDrafts({
               <Input id="document-heading" name="heading" placeholder={labels[kind]} defaultValue={editing?.heading} required maxLength={80} />
             </div>
             <div className="space-y-1">
+              <Label htmlFor="document-party-profile">Saved {kind === "supplier_bill" ? "supplier" : "customer"} (optional)</Label>
+              <select id="document-party-profile" className={selectClass} value={partyId ?? ""} disabled={partyQuery.isPending}
+                onChange={(e) => selectParty(Number(e.target.value) || null)}>
+                <option value="">Enter name manually</option>
+                {partyQuery.data?.filter((party) => party.type === (kind === "supplier_bill" ? "vendor" : "customer"))
+                  .map((party) => <option key={party.id} value={party.id}>{party.name} · #{party.id}</option>)}
+              </select>
+              {partyQuery.error && <p role="alert" className="text-sm text-destructive">{partyQuery.error.message}</p>}
+            </div>
+            <div className="space-y-1">
               <Label htmlFor="document-party">{kind === "supplier_bill" ? "Supplier" : "Customer"} name</Label>
-              <Input id="document-party" name="partyName" defaultValue={editing?.partyName} required maxLength={160} />
+              <Input id="document-party" name="partyName" value={partyName} readOnly={partyId !== null} onChange={(e) => setPartyName(e.target.value)} required maxLength={160} />
             </div>
             <div className="space-y-1">
               <Label htmlFor="document-reference">Reference (optional)</Label>
@@ -146,22 +192,24 @@ export function AccountingDocumentDrafts({
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1">
               <Label htmlFor="document-vat">VAT</Label>
-              <select id="document-vat" name="taxCodeId" className={selectClass} disabled={taxQuery.isError} defaultValue={editing?.taxCodeId ?? ""}>
+              <select id="document-vat" name="taxCodeId" className={selectClass} disabled={taxQuery.isError} value={vat.taxCodeId ?? ""} onChange={(e) => setVat({ ...vat, taxCodeId: Number(e.target.value) || null })}>
                 <option value="">No VAT</option>
-                {taxQuery.data?.filter((code) => code.isActive).map((code) =>
-                  <option key={code.id} value={code.id}>{code.name} ({Number(code.rate)}%)</option>)}
+                {taxQuery.data?.map((code) =>
+                  <option key={code.id} value={code.id} disabled={!code.isActive}>
+                    {code.name} ({Number(code.rate)}%){!code.isActive && " · Inactive"}
+                  </option>)}
               </select>
               {taxQuery.isError && <p role="alert" className="text-sm text-destructive">{taxQuery.error.message}</p>}
             </div>
             <div className="space-y-1">
               <Label htmlFor="document-vat-mode">Amounts entered</Label>
-              <select id="document-vat-mode" name="taxMode" className={selectClass} defaultValue={editing?.taxMode ?? "exclusive"}>
+              <select id="document-vat-mode" name="taxMode" className={selectClass} value={vat.taxMode} onChange={(e) => setVat({ ...vat, taxMode: e.target.value === "inclusive" ? "inclusive" : "exclusive" })}>
                 <option value="exclusive">Exclude VAT</option>
                 <option value="inclusive">Include VAT</option>
               </select>
             </div>
             <label className="flex items-center gap-2 text-sm">
-              <input name="roundVat" type="checkbox" defaultChecked={editing?.roundVat ?? false} /> Round VAT to the nearest fils per line
+              <input name="roundVat" type="checkbox" checked={vat.roundVat} onChange={(e) => setVat({ ...vat, roundVat: e.target.checked })} /> Round VAT to the nearest fils per line
             </label>
           </div>
           {lines.map((line, index) => <fieldset key={index} className="grid items-end gap-2 rounded-lg border p-3 sm:grid-cols-[minmax(0,1fr)_9rem_auto]">
@@ -195,8 +243,11 @@ export function AccountingDocumentDrafts({
           </div>
           {!draft.journalEntryId && <div className="flex flex-wrap gap-2">
             <Button type="button" variant="outline" disabled={save.isPending || post.isPending} onClick={() => { save.reset(); load(draft); }}>Edit draft #{draft.id}</Button>
-            {isAdmin && <Button type="button" variant="outline" disabled={save.isPending || post.isPending} onClick={() => { post.reset(); setPosting(draft); }}>Review posting</Button>}
+            {canPost && <Button type="button" variant="outline" disabled={save.isPending || post.isPending} onClick={() => { post.reset(); setPosting(draft); }}>Review posting</Button>}
           </div>}
+          {draft.journalEntryId && <DocumentCredits id={draft.id} date={draft.documentDate} canPost={canCredit} canReverse={canReverse} canWriteOff={canWriteOff && draft.kind === "customer_invoice"} accounts={accounts} request={request} onLedgerChange={onLedgerChange} />}
+          {canPost && invoiceTest.data?.enabled && draft.kind === "customer_invoice" && draft.journalEntryId &&
+            <EInvoiceTest id={draft.id} request={request} />}
           {posting?.id === draft.id && <form className="w-full space-y-3 border-t pt-3" onSubmit={(event) => {
             event.preventDefault();
             post.mutate({ draft, ledgerAccountId: Number(new FormData(event.currentTarget).get("ledgerAccountId")) });
@@ -216,7 +267,8 @@ export function AccountingDocumentDrafts({
           </form>}
         </div>)}
       </div>
-      {isAdmin && <details className="rounded-xl border p-4">
+      {canManageVat && partyQuery.isSuccess && taxQuery.isSuccess && <VatPartyDefaults request={request} parties={partyQuery.data} taxCodes={taxQuery.data} />}
+      {canManageVat && <details className="rounded-xl border p-4">
         <summary className="cursor-pointer font-semibold">Configure VAT codes</summary>
         <form className="mt-4 grid gap-3 sm:grid-cols-2" onSubmit={(event) => {
           event.preventDefault();

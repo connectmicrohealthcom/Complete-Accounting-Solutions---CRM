@@ -103,6 +103,7 @@ jobs:
         run: pnpm --filter @workspace/scripts stage2-smoke
       - name: Stage 3 accounting smoke test
         env:
+          NODE_ENV: test
           SMOKE_BASE_URL: http://127.0.0.1:5001
           SMOKE_EMAIL: stage0-admin@completeaccounting.test
           SMOKE_PASSWORD: ${{ secrets.SMOKE_PASSWORD }}
