@@ -11,6 +11,7 @@
     "stage1-smoke": "tsx ./src/stage1-smoke.ts",
     "stage2-smoke": "tsx ./src/stage2-smoke.ts",
     "stage3-smoke": "tsx ./src/stage3-smoke.ts",
+    "stage4-platform-smoke": "tsx ./src/stage4-platform-smoke.ts",
     "automation:run": "tsx ./src/stage2-automation.ts"
   },
   "dependencies": {
