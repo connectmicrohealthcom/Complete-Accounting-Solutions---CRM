@@ -1,5 +1,6 @@
+import { lockSalonBalance, postSalonPrepaidReceipt, postSalonPrepaidUse, salonDate, sendSalonPrepaidError, SalonPrepaidError } from "../services/salon-prepaid";
 import { Router, type IRouter } from "express";
-import { eq, and, desc } from "drizzle-orm";
+import { eq, and, desc, sql } from "drizzle-orm";
 import { z } from "zod";
 import { db, packagesTable, packageServicesTable, servicesTable, clientsTable, clientPackagesTable, clientPackageUsageTable } from "@workspace/db";
 import {
@@ -17,6 +18,7 @@ const PurchasePackageBody = z.object({
   clientId: z.number().int(),
   packageId: z.number().int(),
   purchaseDate: z.string().optional(),
+  paymentMethod: z.enum(["cash", "bank_transfer", "card"]).default("cash"),
 });
 
 const UsePackageBody = z.object({
@@ -105,23 +107,23 @@ router.post("/client-packages", async (req, res): Promise<void> => {
   const expiry = new Date(purchasedAt);
   expiry.setDate(expiry.getDate() + pkg.validityDays);
 
-  const [clientPackage] = await db.insert(clientPackagesTable).values({
-    clientId: client.id,
-    packageId: pkg.id,
-    purchasedAt,
-    expiryDate: expiry.toISOString().split("T")[0],
-  }).returning();
-
-  if (pkg.loyaltyPointsBonus > 0) {
-    await db.update(clientsTable).set({ loyaltyPoints: client.loyaltyPoints + pkg.loyaltyPointsBonus }).where(eq(clientsTable.id, client.id));
-  }
-
-  res.status(201).json({
-    ...clientPackage,
-    packageName: pkg.name,
-    price: Number(pkg.price),
-    loyaltyPointsBonus: pkg.loyaltyPointsBonus,
-  });
+  try {
+    const clientPackage = await db.transaction(async (tx) => {
+      const [row] = await tx.insert(clientPackagesTable).values({
+        clientId: client.id, packageId: pkg.id, purchasedAt, expiryDate: expiry.toISOString().slice(0, 10),
+      }).returning();
+      const limits = await tx.select({ serviceId: packageServicesTable.serviceId, quantity: packageServicesTable.quantity })
+        .from(packageServicesTable).where(eq(packageServicesTable.packageId, pkg.id));
+      await postSalonPrepaidReceipt(tx, { kind: "package", saleId: row.id, customerName: client.name,
+        amount: pkg.price, method: parsed.data.paymentMethod, date: salonDate(purchasedAt), expiryDate: row.expiryDate,
+        limits, actor: req.session.staffId });
+      if (pkg.loyaltyPointsBonus > 0) {
+        await tx.update(clientsTable).set({ loyaltyPoints: sql`${clientsTable.loyaltyPoints} + ${pkg.loyaltyPointsBonus}` }).where(eq(clientsTable.id, client.id));
+      }
+      return row;
+    });
+    res.status(201).json({ ...clientPackage, packageName: pkg.name, price: Number(pkg.price), loyaltyPointsBonus: pkg.loyaltyPointsBonus });
+  } catch (error) { sendSalonPrepaidError(error, res); }
 });
 
 router.get("/clients/:id/packages", async (req, res): Promise<void> => {
@@ -148,23 +150,26 @@ router.post("/client-packages/:id/use", async (req, res): Promise<void> => {
   const parsed = UsePackageBody.safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
 
-  const [cp] = await db.select().from(clientPackagesTable).where(eq(clientPackagesTable.id, clientPackageId));
-  if (!cp) { res.status(404).json({ error: "Client package not found" }); return; }
-  if (cp.expiryDate < new Date().toISOString().split("T")[0]) { res.status(409).json({ error: "Package is expired" }); return; }
-
-  const [included] = await db.select().from(packageServicesTable)
-    .where(and(eq(packageServicesTable.packageId, cp.packageId), eq(packageServicesTable.serviceId, parsed.data.serviceId)));
-  if (!included) { res.status(400).json({ error: "Service is not included in this package" }); return; }
-
-  const used = await db.select().from(clientPackageUsageTable)
-    .where(and(eq(clientPackageUsageTable.clientPackageId, clientPackageId), eq(clientPackageUsageTable.serviceId, parsed.data.serviceId)));
-  if (used.length >= included.quantity) { res.status(409).json({ error: "No remaining uses for this service" }); return; }
-
-  await db.insert(clientPackageUsageTable).values({
-    clientPackageId,
-    serviceId: parsed.data.serviceId,
-  });
-  res.json({ success: true, remaining: included.quantity - used.length - 1 });
+  try {
+    const remaining = await db.transaction(async (tx) => {
+      const [cp] = await tx.select().from(clientPackagesTable).where(eq(clientPackagesTable.id, clientPackageId)).for("update");
+      if (!cp) throw new SalonPrepaidError("Client package not found", 404);
+      if (cp.expiryDate < salonDate()) throw new SalonPrepaidError("Package is expired");
+      const posted = await lockSalonBalance(tx, "package", clientPackageId);
+      const limits = posted?.serviceLimits ?? await tx.select({ serviceId: packageServicesTable.serviceId, quantity: packageServicesTable.quantity })
+        .from(packageServicesTable).where(eq(packageServicesTable.packageId, cp.packageId));
+      const quantity = limits.filter((row) => row.serviceId === parsed.data.serviceId).reduce((sum, row) => sum + row.quantity, 0);
+      if (!quantity) throw new SalonPrepaidError("Service is not included in this package", 400);
+      const used = await tx.select({ serviceId: clientPackageUsageTable.serviceId }).from(clientPackageUsageTable)
+        .where(eq(clientPackageUsageTable.clientPackageId, clientPackageId));
+      const usedForService = used.filter((row) => row.serviceId === parsed.data.serviceId).length;
+      if (usedForService >= quantity) throw new SalonPrepaidError("No remaining uses for this service");
+      await tx.insert(clientPackageUsageTable).values({ clientPackageId, serviceId: parsed.data.serviceId });
+      await postSalonPrepaidUse(tx, posted, used.length + 1, req.session.staffId);
+      return quantity - usedForService - 1;
+    });
+    res.json({ success: true, remaining });
+  } catch (error) { sendSalonPrepaidError(error, res); }
 });
 
 router.get("/clients/:id/loyalty", async (req, res): Promise<void> => {

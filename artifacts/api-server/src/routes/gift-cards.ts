@@ -1,3 +1,6 @@
+import { allocateGiftWallet, postSalonPrepaidReceipt, postStandaloneWalletUse, salonDate, salonPrepaidEnabled, sendSalonPrepaidError, SalonPrepaidError } from "../services/salon-prepaid";
+import { parseLedgerAmount } from "../services/accounting";
+import { formatMoney } from "../services/document-vat";
 import { Router, type IRouter } from "express";
 import { eq, desc, sql } from "drizzle-orm";
 import {
@@ -109,62 +112,39 @@ router.post("/gift-cards", async (req, res): Promise<void> => {
 
   const { clientId, typeId, paymentMethod } = parsed.data;
 
-  const [client] = await db.select().from(clientsTable).where(eq(clientsTable.id, clientId));
-  if (!client) { res.status(404).json({ error: "Client not found" }); return; }
-
-  const [type] = await db.select().from(giftCardTypesTable).where(eq(giftCardTypesTable.id, typeId));
-  if (!type) { res.status(404).json({ error: "Gift card type not found" }); return; }
-
-  let referenceCode = generateReferenceCode();
-  let attempts = 0;
-  while (attempts < 5) {
-    const existing = await db.select({ id: giftCardsTable.id }).from(giftCardsTable).where(eq(giftCardsTable.referenceCode, referenceCode));
-    if (!existing.length) break;
-    referenceCode = generateReferenceCode();
-    attempts++;
-  }
-
-  let expiryDate: string | null = null;
-  if (type.validityDays) {
-    const expiry = new Date();
-    expiry.setDate(expiry.getDate() + type.validityDays);
-    expiryDate = expiry.toISOString().split("T")[0];
-  }
-
-  const [card] = await db.insert(giftCardsTable).values({
-    clientId,
-    typeId,
-    referenceCode,
-    purchaseAmount: String(type.purchaseAmount),
-    creditAmount: String(type.creditAmount),
-    remainingBalance: String(type.creditAmount),
-    paymentMethod,
-    expiryDate,
-    status: "active",
-  }).returning();
-
-  const newBalance = Number(client.walletBalance) + Number(type.creditAmount);
-  await db.update(clientsTable).set({ walletBalance: String(newBalance) }).where(eq(clientsTable.id, clientId));
-
-  await db.insert(walletTransactionsTable).values({
-    clientId,
-    type: "credit",
-    amount: String(type.creditAmount),
-    balanceAfter: String(newBalance),
-    description: `Gift card purchased: ${type.name} (${referenceCode})`,
-    referenceType: "gift_card",
-    referenceId: card.id,
-  });
-
-  res.status(201).json({
-    ...card,
-    purchaseAmount: Number(card.purchaseAmount),
-    creditAmount: Number(card.creditAmount),
-    remainingBalance: Number(card.remainingBalance),
-    purchasedAt: card.purchasedAt.toISOString(),
-    typeName: type.name,
-    clientName: client.name,
-  });
+  try {
+    const result = await db.transaction(async (tx) => {
+      const [client] = await tx.select().from(clientsTable).where(eq(clientsTable.id, clientId)).for("update");
+      if (!client) throw new SalonPrepaidError("Client not found", 404);
+      const [type] = await tx.select().from(giftCardTypesTable).where(eq(giftCardTypesTable.id, typeId));
+      if (!type) throw new SalonPrepaidError("Gift card type not found", 404);
+      if (!type.isActive) throw new SalonPrepaidError("Gift card type is inactive");
+      const credit = parseLedgerAmount(type.creditAmount);
+      const wallet = parseLedgerAmount(client.walletBalance);
+      if (!credit || !wallet) throw new SalonPrepaidError("Invalid wallet balance.");
+      let expiryDate: string | null = null;
+      if (type.validityDays) {
+        const date = new Date();
+        date.setUTCDate(date.getUTCDate() + type.validityDays);
+        expiryDate = salonDate(date);
+      }
+      const [card] = await tx.insert(giftCardsTable).values({
+        clientId, typeId, referenceCode: generateReferenceCode(), purchaseAmount: type.purchaseAmount,
+        creditAmount: type.creditAmount, remainingBalance: type.creditAmount, paymentMethod, expiryDate, status: "active",
+      }).returning();
+      await postSalonPrepaidReceipt(tx, { kind: "gift_card", saleId: card.id, customerName: client.name,
+        amount: card.purchaseAmount, method: paymentMethod, date: salonDate(card.purchasedAt), expiryDate, limits: [], actor: req.session.staffId });
+      const balance = formatMoney(wallet.minorUnits + credit.minorUnits);
+      await tx.update(clientsTable).set({ walletBalance: balance }).where(eq(clientsTable.id, clientId));
+      await tx.insert(walletTransactionsTable).values({
+        clientId, type: "credit", amount: type.creditAmount, balanceAfter: balance,
+        description: `Gift card purchased: ${type.name} (${card.referenceCode})`, referenceType: "gift_card", referenceId: card.id,
+      });
+      return { ...card, purchaseAmount: Number(card.purchaseAmount), creditAmount: Number(card.creditAmount),
+        remainingBalance: Number(card.remainingBalance), purchasedAt: card.purchasedAt.toISOString(), typeName: type.name, clientName: client.name };
+    });
+    res.status(201).json(result);
+  } catch (error) { sendSalonPrepaidError(error, res); }
 });
 
 router.get("/gift-cards", async (_req, res): Promise<void> => {
@@ -236,47 +216,36 @@ router.post("/clients/:id/wallet/redeem", async (req, res): Promise<void> => {
   const parsed = WalletRedeemBody.safeParse(req.body);
   if (!parsed.success) { res.status(400).json({ error: parsed.error.message }); return; }
 
-  const [client] = await db.select().from(clientsTable).where(eq(clientsTable.id, clientId));
-  if (!client) { res.status(404).json({ error: "Not found" }); return; }
-
-  const currentBalance = Number(client.walletBalance);
-  if (currentBalance < parsed.data.amount) {
-    res.status(400).json({ error: "Insufficient wallet balance" });
-    return;
-  }
-
-  if (parsed.data.referenceType === "gift_card") {
-    if (!parsed.data.referenceId) { res.status(400).json({ error: "Gift card referenceId is required" }); return; }
-    const [card] = await db.select().from(giftCardsTable).where(eq(giftCardsTable.id, parsed.data.referenceId));
-    if (!card || card.clientId !== clientId) { res.status(404).json({ error: "Gift card not found for client" }); return; }
-    const today = new Date().toISOString().split("T")[0];
-    if (card.status !== "active" || (card.expiryDate != null && card.expiryDate < today)) {
-      res.status(409).json({ error: "Gift card is not active" });
-      return;
-    }
-    if (Number(card.remainingBalance) < parsed.data.amount) {
-      res.status(400).json({ error: "Insufficient gift card balance" });
-      return;
-    }
-    await db.update(giftCardsTable)
-      .set({ remainingBalance: String(Number(card.remainingBalance) - parsed.data.amount) })
-      .where(eq(giftCardsTable.id, card.id));
-  }
-
-  const newBalance = currentBalance - parsed.data.amount;
-  await db.update(clientsTable).set({ walletBalance: String(newBalance) }).where(eq(clientsTable.id, clientId));
-
-  await db.insert(walletTransactionsTable).values({
-    clientId,
-    type: "debit",
-    amount: String(parsed.data.amount),
-    balanceAfter: String(newBalance),
-    description: parsed.data.description,
-    referenceType: parsed.data.referenceType,
-    referenceId: parsed.data.referenceId,
-  });
-
-  res.json({ clientId, balance: newBalance });
+  try {
+    const newBalance = await db.transaction(async (tx) => {
+      const [client] = await tx.select().from(clientsTable).where(eq(clientsTable.id, clientId)).for("update");
+      if (!client) throw new SalonPrepaidError("Not found", 404);
+      const amount = parseLedgerAmount(parsed.data.amount);
+      const wallet = parseLedgerAmount(client.walletBalance);
+      if (!amount || !wallet || wallet.minorUnits < amount.minorUnits) throw new SalonPrepaidError("Insufficient or invalid wallet balance", 400);
+      const cardId = parsed.data.referenceType === "gift_card" ? parsed.data.referenceId : undefined;
+      if (parsed.data.referenceType === "gift_card" && !cardId) throw new SalonPrepaidError("Gift card referenceId is required", 400);
+      if (salonPrepaidEnabled()) {
+        const allocation = await allocateGiftWallet(tx, clientId, wallet.minorUnits, amount.minorUnits, cardId);
+        await postStandaloneWalletUse(tx, allocation, req.session.staffId);
+      } else if (cardId) {
+        const [card] = await tx.select().from(giftCardsTable).where(eq(giftCardsTable.id, cardId)).for("update");
+        if (!card || card.clientId !== clientId) throw new SalonPrepaidError("Gift card not found for client", 404);
+        if (card.status !== "active" || (card.expiryDate !== null && card.expiryDate < salonDate())) throw new SalonPrepaidError("Gift card is not active");
+        const available = parseLedgerAmount(card.remainingBalance)!.minorUnits;
+        if (available < amount.minorUnits) throw new SalonPrepaidError("Insufficient gift card balance", 400);
+        await tx.update(giftCardsTable).set({ remainingBalance: formatMoney(available - amount.minorUnits) }).where(eq(giftCardsTable.id, cardId));
+      }
+      const balance = formatMoney(wallet.minorUnits - amount.minorUnits);
+      await tx.update(clientsTable).set({ walletBalance: balance }).where(eq(clientsTable.id, clientId));
+      await tx.insert(walletTransactionsTable).values({
+        clientId, type: "debit", amount: amount.decimal, balanceAfter: balance, description: parsed.data.description,
+        referenceType: parsed.data.referenceType, referenceId: parsed.data.referenceId,
+      });
+      return Number(balance);
+    });
+    res.json({ clientId, balance: newBalance });
+  } catch (error) { sendSalonPrepaidError(error, res); }
 });
 
 router.get("/gift-cards/liability", async (_req, res): Promise<void> => {

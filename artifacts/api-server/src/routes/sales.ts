@@ -1,8 +1,9 @@
 import { Router, type IRouter } from "express";
 import { eq, and, gte, lte, sql, desc } from "drizzle-orm";
 import { db, salesTable, saleItemsTable, staffTable, clientsTable, clientsTable as ct, servicesTable, productsTable, appointmentsTable } from "@workspace/db";
+import { allocateGiftWallet, postWalletSale, salonPrepaidEnabled, sendSalonPrepaidError, SalonPrepaidError, type WalletAllocation } from "../services/salon-prepaid";
 import { recordStockMovement } from "../services/inventory-movements";
-import { CLOSED_PERIOD_MESSAGE, postSaleTx } from "../services/accounting";
+import { CLOSED_PERIOD_MESSAGE, parseLedgerAmount, postSaleTx } from "../services/accounting";
 import {
   CreateSaleBody,
   GetSaleParams,
@@ -113,10 +114,14 @@ router.post("/sales", async (req, res): Promise<void> => {
       if (discount > subtotal) throw new Error("DISCOUNT_EXCEEDS_SUBTOTAL");
       const total = Math.round((subtotal - discount) * 100) / 100;
 
+      let walletAllocation: WalletAllocation | undefined;
       if (saleData.paymentMethod === "wallet") {
         if (saleData.clientId == null) throw new Error("WALLET_CLIENT_REQUIRED");
-        const [client] = await tx.select().from(clientsTable).where(eq(clientsTable.id, saleData.clientId));
-        if (!client || Number(client.walletBalance) < total) throw new Error("INSUFFICIENT_WALLET_BALANCE");
+        const [client] = await tx.select().from(clientsTable).where(eq(clientsTable.id, saleData.clientId)).for("update");
+        const wallet = parseLedgerAmount(client?.walletBalance);
+        const spent = parseLedgerAmount(total);
+        if (!client || !wallet || !spent || wallet.minorUnits < spent.minorUnits) throw new Error("INSUFFICIENT_WALLET_BALANCE");
+        if (salonPrepaidEnabled()) walletAllocation = await allocateGiftWallet(tx, client.id, wallet.minorUnits, spent.minorUnits);
       }
 
       if (saleData.paymentMethod === "loyalty_points") {
@@ -171,7 +176,8 @@ router.post("/sales", async (req, res): Promise<void> => {
         }
       }
 
-      await postSaleTx(tx, sale.id, (req as any).session?.staffId);
+      if (walletAllocation?.entries.length) await postWalletSale(tx, sale.id, walletAllocation, req.session.staffId);
+      else await postSaleTx(tx, sale.id, req.session.staffId);
 
       if (saleData.appointmentId != null) {
         await tx.update(appointmentsTable)
@@ -184,6 +190,7 @@ router.post("/sales", async (req, res): Promise<void> => {
 
     res.status(201).json(await buildSaleResponse(result));
   } catch (error) {
+    if (error instanceof SalonPrepaidError) { sendSalonPrepaidError(error, res); return; }
     const messages: Record<string, [number, string]> = {
       ACCOUNTING_PERIOD_CLOSED: [409, CLOSED_PERIOD_MESSAGE],
       STAFF_NOT_ACTIVE: [400, "Staff member is not active"],

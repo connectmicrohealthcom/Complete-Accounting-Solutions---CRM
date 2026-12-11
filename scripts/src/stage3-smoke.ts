@@ -667,6 +667,7 @@ async function main(){
  await request(permissionRoute, { method: "PUT", body: JSON.stringify({ ...permissionBody, allowed: false }) });
  await expectStatus(await managerRequest(auditPath), 403, "Revoke the manager's audit access");
 
+ await expectStatus(await post(reopenPath, { reason: "Run isolated staff payout tests" }), 200, "Reopen period for staff payout tests");
  const expiryClient = await request<{ id: number }>("/api/clients", {
    method: "POST", body: JSON.stringify({ name: "Stage 3 expiry fixture", phone: "0500000033" }),
  });
@@ -700,7 +701,6 @@ async function main(){
  const extendedMemberships = await request<Array<{ id: number; expiryDate: string }>>("/api/memberships/sales");
  assert.equal(extendedMemberships.find((item) => item.id === membership.id)?.expiryDate, nextExpiry);
 
- await expectStatus(await post(reopenPath, { reason: "Run isolated staff payout tests" }), 200, "Reopen period for staff payout tests");
  const staffRoute = "/api/accounting/staff-payables";
  await expectStatus(await managerRequest(staffRoute), 403, "Restrict staff payable access");
  const recordedTip = await request<{ id: number }>("/api/tips", {
@@ -806,6 +806,46 @@ async function main(){
  await request(permissionRoute, { method: "PUT", body: JSON.stringify({ capability: "close_periods", allowed: true }) });
  const restoredManagerAccess = await managerRequest("/api/accounting/access");
  assert.ok((await restoredManagerAccess.json() as { capabilities: string[] }).capabilities.includes("close_periods"));
+
+ const automationService = await request<{ id: number }>("/api/services", {
+   method: "POST", body: JSON.stringify({ name: "Test prepaid service", price: 100, duration: 30 }),
+ });
+ const autoPackage = await request<{ id: number }>("/api/packages", {
+   method: "POST", body: JSON.stringify({ name: "Test prepaid package", price: 98, validityDays: 30,
+     services: [{ serviceId: automationService.id, quantity: 3 }] }),
+ });
+ const bought = await request<{ id: number }>("/api/client-packages", {
+   method: "POST", body: JSON.stringify({ packageId: autoPackage.id, clientId: expiryClient.id }),
+ });
+ const autoRef = `SALON-PACKAGE-${bought.id}`;
+ const balancesAfterPurchase = await request<{ balances: Array<{ id: number; reference: string; remaining: string }> }>(prepaidRoute);
+ const purchase = balancesAfterPurchase.balances.find((row) => row.reference === autoRef)!;
+ assert.equal(purchase.remaining, "98.00");
+ const usePath = `/api/client-packages/${bought.id}/use`;
+ await expectStatus(await post(usePath, { serviceId: automationService.id }), 200, "Recognize package use from the salon endpoint");
+ const afterUse = await request<typeof balancesAfterPurchase>(prepaidRoute);
+ assert.equal(afterUse.balances.find((row) => row.id === purchase.id)?.remaining, "65.34");
+ await expectStatus(await post(`${prepaidRoute}/${purchase.id}/movements`, {
+   date: auditDate, amount: "65.34", movement: "refund", reason: "Confirmed refund test",
+   accountId: cash.id, requestKey: randomUUID(), confirmed: true,
+ }), 201, "Refund remaining package and close service access");
+ await expectStatus(await post(usePath, { serviceId: automationService.id }), 409, "Prevent use after package refund");
+
+ const giftBefore = await request<typeof balancesAfterPurchase>(prepaidRoute);
+ const operationalGift = giftBefore.balances.find((row) => row.reference === `SALON-GIFT_CARD-${gift.id}`)!;
+ assert.equal(operationalGift.remaining, "100.00");
+ const walletPath = `/api/clients/${expiryClient.id}/wallet`;
+ await expectStatus(await post(`${walletPath}/redeem`, {
+   amount: 30, description: "Use part of promotional gift card", referenceType: "gift_card", referenceId: gift.id,
+ }), 200, "Redeem face value against proportional gift liability");
+ const afterGiftUse = await request<typeof balancesAfterPurchase>(prepaidRoute);
+ assert.equal(afterGiftUse.balances.find((row) => row.id === operationalGift.id)?.remaining, "75.00");
+ assert.equal((await request<{ balance: number }>(walletPath)).balance, 90);
+ await expectStatus(await post(`${prepaidRoute}/${operationalGift.id}/movements`, {
+   date: auditDate, amount: "75.00", movement: "refund", reason: "Confirmed gift refund",
+   accountId: cash.id, requestKey: randomUUID(), confirmed: true,
+ }), 201, "Refund the remaining gift card and remove unspent face value from the wallet");
+ assert.equal((await request<{ balance: number }>(walletPath)).balance, 0);
 
  await request("/api/auth/logout",{method:"POST"});
  console.log("STAGE3_SMOKE_PASS");

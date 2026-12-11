@@ -135,6 +135,18 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
       JOIN accounts account ON account.id = expense.account_id AND account.type = 'expense'
       WHERE payable.kind = 'commission' AND expense.debit > 0
     ),
+    prepaid_service_postings AS (
+      SELECT event.id AS event_id, revenue.id AS account_id, event.entry_date, event.direction * movement.amount AS amount
+      FROM journal_events event
+      JOIN journal_entries original ON original.id = event.original_id AND original.reference_type IN ('salon_prepaid_use', 'sale')
+      JOIN cas_private.accounting_prepaid_movements movement ON movement.journal_entry_id = original.id AND movement.movement = 'use'
+      JOIN cas_private.accounting_prepaid_balances prepaid ON prepaid.id = movement.balance_id
+      JOIN accounts revenue ON revenue.code = '4000'
+      WHERE prepaid.operational_sale_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM journal_lines receipt JOIN cash_accounts funds ON funds.id = receipt.account_id
+        WHERE receipt.journal_entry_id = prepaid.journal_entry_id AND receipt.debit > 0
+      )
+    ),
     recognized AS (
       SELECT account_id, amount FROM document_postings WHERE entry_date >= ${from}
       UNION ALL
@@ -143,6 +155,8 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
       SELECT account_id, amount FROM settled_sales WHERE entry_date >= ${from}
       UNION ALL
       SELECT account_id, amount FROM settled_commissions WHERE entry_date >= ${from}
+      UNION ALL
+      SELECT account_id, amount FROM prepaid_service_postings WHERE entry_date >= ${from}
     ),
     report AS (
       SELECT account.code, account.name, account.type,
@@ -161,6 +175,9 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
         AND original.reference_type IS DISTINCT FROM 'accounting_card_settlement'
         AND original.reference_type IS DISTINCT FROM 'accounting_staff_payable'
         AND original.reference_type IS DISTINCT FROM 'accounting_staff_payout'
+        AND NOT EXISTS (
+          SELECT 1 FROM prepaid_service_postings covered WHERE covered.event_id = event.id
+        )
         AND NOT (original.reference_type IS NOT DISTINCT FROM 'sale' AND EXISTS (
           SELECT 1 FROM settled_receipts card WHERE card.receipt_journal_id = original.id
           GROUP BY card.receipt_journal_id HAVING SUM(card.direction) > 0

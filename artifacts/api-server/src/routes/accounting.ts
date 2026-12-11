@@ -222,9 +222,22 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
           staffPayout = payout;
         }
       }
-      if (original.referenceType === "accounting_prepaid_balance" || original.referenceType === "accounting_prepaid_movement") {
+      const [managedUse] = original.referenceType === "sale" ? await tx.select({ id: accountingPrepaidMovementsTable.id })
+        .from(accountingPrepaidMovementsTable).where(eq(accountingPrepaidMovementsTable.journalEntryId, id)).limit(1) : [];
+      if (original.referenceType === "salon_prepaid_use" || managedUse) {
+        throw new PaymentError("A salon service use cannot be reversed from the journal alone.");
+      }
+      if (original.referenceType === "salon_prepaid_receipt" || original.referenceType === "accounting_prepaid_balance" || original.referenceType === "accounting_prepaid_movement") {
+        const [gift] = await tx.select({ id: accountingPrepaidBalancesTable.id }).from(accountingPrepaidBalancesTable)
+          .where(and(eq(accountingPrepaidBalancesTable.kind, "gift_card"),
+            sql`${accountingPrepaidBalancesTable.operationalSaleId} IS NOT NULL`,
+            original.referenceType === "salon_prepaid_receipt"
+              ? eq(accountingPrepaidBalancesTable.journalEntryId, id)
+              : eq(accountingPrepaidBalancesTable.id, original.referenceId ?? 0),
+          ));
+        if (gift) throw new PaymentError("The gift-card wallet and ledger must be corrected together.");
         if (!await hasAccountingAccess(tx, req, "manage_prepaid_balances")) throw new PaymentError("You do not have prepaid ledger permission.", 403);
-        if (original.referenceType === "accounting_prepaid_balance") {
+        if (original.referenceType !== "accounting_prepaid_movement") {
           const [balance] = await tx.select({ id: accountingPrepaidBalancesTable.id }).from(accountingPrepaidBalancesTable)
             .where(eq(accountingPrepaidBalancesTable.journalEntryId, id));
           if (!balance) throw new PaymentError("Only the original prepaid journal can be reversed.");

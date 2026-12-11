@@ -1,6 +1,6 @@
 import { Router, type IRouter } from "express";
-import { eq } from "drizzle-orm";
-import { clientMembershipsTable, db, giftCardsTable } from "@workspace/db";
+import { and, eq } from "drizzle-orm";
+import { accountingPrepaidBalancesTable, clientMembershipsTable, db, giftCardsTable } from "@workspace/db";
 import { requireAccountingAccess } from "../services/accounting-access";
 import { audit, isCalendarDate } from "../services/accounting";
 
@@ -34,6 +34,9 @@ router.post("/accounting/prepaid/:kind/:id/extend", requireAccountingAccess("ext
       return { status: 409, body: { error: "The expiry date changed. Refresh the record before extending it." } };
     }
     await tx.update(table).set({ expiryDate }).where(eq(table.id, id));
+    await tx.update(accountingPrepaidBalancesTable).set({ expiryDate }).where(and(
+      eq(accountingPrepaidBalancesTable.kind, kind), eq(accountingPrepaidBalancesTable.operationalSaleId, id),
+    ));
     await audit(tx, "extend_expiry", kind, id, { expiryDate: prior.expiryDate }, { expiryDate, reason }, req.session.staffId);
     return { status: 200, body: { id, expiryDate } };
   });

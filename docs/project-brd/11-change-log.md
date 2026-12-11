@@ -1,5 +1,12 @@
 # Change Log
 
+## 11 December 2026 — Salon prepaid posting test integration
+
+- Package, membership and gift-card purchase routes create a liability in the test environment. Package and membership service use recognizes the allocated paid amount using a sale-time snapshot of included services.
+- Direct wallet redemption and POS wallet checkout consume the same gift-card credit. For the test configuration, gift-card cash value is released in proportion to the face value used. An AED 100 payment for AED 120 in credits releases AED 25 when AED 30 in credits are used.
+- Confirmed refunds and expiry in the prepaid ledger close the unused balance. Gift-card closure also removes the corresponding unused credit from the wallet.
+- This integration is enabled for tests and opt-in development. Automatic expiry scheduling, booking-deposit hooks and coordinated undo of salon use still need work.
+
 ## 11 December 2026 — Apply a customer deposit to an invoice
 
 - Link a deposit to a saved customer and select one of that customer's posted invoices. The application reduces the outstanding deposit and receivable together.

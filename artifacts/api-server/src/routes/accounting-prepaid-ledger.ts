@@ -3,7 +3,7 @@ import { Router, type IRouter, type Response } from "express";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   accountingPrepaidBalancesTable as balances, accountingPrepaidMovementsTable as movements,
-  accountingCreditsTable as credits, accountingDocumentDraftsTable as documents, counterpartiesTable, accountsTable, db, journalEntriesTable as journals, journalLinesTable as lines, prepaidKinds,
+  accountingCreditsTable as credits, accountingDocumentDraftsTable as documents, counterpartiesTable, accountsTable, clientsTable, giftCardsTable, walletTransactionsTable, db, journalEntriesTable as journals, journalLinesTable as lines, prepaidKinds,
 } from "@workspace/db";
 import { assertOpenPeriod, audit, CLOSED_PERIOD_MESSAGE, ensureDefaultAccounts, isCalendarDate, parseLedgerAmount } from "../services/accounting";
 import { requireAccountingAccess } from "../services/accounting-access";
@@ -143,6 +143,17 @@ router.post(`${path}/:id/movements`, async (req, res) => {
   const value = formatMoney(amount.minorUnits);
   try {
     const result = await db.transaction(async (tx) => {
+      const [source] = await tx.select({ kind: balances.kind, operationalSaleId: balances.operationalSaleId }).from(balances).where(eq(balances.id, id));
+      let gift: typeof giftCardsTable.$inferSelect | undefined;
+      let wallet: string | undefined;
+      if (source?.kind === "gift_card" && source.operationalSaleId !== null) {
+        const [owner] = await tx.select({ clientId: giftCardsTable.clientId }).from(giftCardsTable).where(eq(giftCardsTable.id, source.operationalSaleId));
+        if (!owner) throw new PaymentError("The linked gift card is missing.");
+        const [client] = await tx.select({ walletBalance: clientsTable.walletBalance }).from(clientsTable).where(eq(clientsTable.id, owner.clientId)).for("update");
+        [gift] = await tx.select().from(giftCardsTable).where(eq(giftCardsTable.id, source.operationalSaleId)).for("update");
+        if (!client || !gift) throw new PaymentError("The linked gift card or wallet is missing.");
+        wallet = client.walletBalance;
+      }
       const [balance] = await tx.select({ record: balances, date: journals.entryDate, status: journals.status })
         .from(balances).innerJoin(journals, eq(journals.id, balances.journalEntryId))
         .where(eq(balances.id, id)).for("update", { of: journals });
@@ -171,6 +182,9 @@ router.post(`${path}/:id/movements`, async (req, res) => {
         .where(and(eq(movements.balanceId, id), eq(journals.status, "posted")));
       const remaining = parseLedgerAmount(balance.record.originalAmount)!.minorUnits - parseLedgerAmount(usage.used)!.minorUnits;
       if (amount.minorUnits > remaining) throw new PaymentError("This amount exceeds the outstanding prepaid balance.");
+      if (balance.record.operationalSaleId !== null && (movement === "use" || amount.minorUnits !== remaining)) {
+        throw new PaymentError("Record use from the salon workflow. A refund or expiry here closes the remaining balance.");
+      }
       if (movement === "expiry" && amount.minorUnits !== remaining) throw new PaymentError("Record expiry for the full remaining balance.");
       await assertOpenPeriod(tx, date);
       const [account] = await tx.select().from(accountsTable).where(and(eq(accountsTable.id, accountId), eq(accountsTable.isActive, true)));
@@ -178,6 +192,21 @@ router.post(`${path}/:id/movements`, async (req, res) => {
         ? (await paymentFundsAccounts(tx)).some((funds) => funds.id === accountId && funds.code !== "1010")
         : account?.type === "revenue" || (movement === "expiry" && account?.type === "liability");
       if (!valid || accountId === balance.record.liabilityAccountId) throw new PaymentError("Choose the approved account for this change.");
+      if (gift && wallet !== undefined) {
+        const face = parseLedgerAmount(gift.remainingBalance)!.minorUnits;
+        const available = parseLedgerAmount(wallet)!.minorUnits;
+        if (gift.status !== "active" || face <= 0n || face > available) {
+          throw new PaymentError("The linked wallet and gift card balances need review.");
+        }
+        const newBalance = formatMoney(available - face);
+        await tx.update(giftCardsTable).set({ remainingBalance: "0.00", status: movement === "expiry" ? "expired" : "refunded" })
+          .where(eq(giftCardsTable.id, gift.id));
+        await tx.update(clientsTable).set({ walletBalance: newBalance }).where(eq(clientsTable.id, gift.clientId));
+        await tx.insert(walletTransactionsTable).values({
+          clientId: gift.clientId, type: "debit", amount: formatMoney(face), balanceAfter: newBalance,
+          description, referenceType: "gift_card", referenceId: gift.id,
+        });
+      }
       const [journal] = await tx.insert(journals).values({
         entryDate: date, description, referenceType: "accounting_prepaid_movement", referenceId: id, source: "prepaid", createdBy: actor,
       }).returning();

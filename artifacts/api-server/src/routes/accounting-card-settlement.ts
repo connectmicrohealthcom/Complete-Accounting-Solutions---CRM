@@ -22,7 +22,7 @@ function eligibleReceipts(date: string) {
     JOIN accounts clearing ON clearing.id = receipt.account_id
     WHERE clearing.code = '1010' AND clearing.is_active AND receipt.debit > 0 AND receipt.credit = 0
       AND original.entry_date <= ${date} AND original.status = 'posted' AND original.reversal_of_id IS NULL
-      AND original.reference_type IN ('sale', 'accounting_payment', 'accounting_payment_batch')
+      AND original.reference_type IN ('sale', 'accounting_payment', 'accounting_payment_batch', 'salon_prepaid_receipt')
       AND NOT EXISTS (
         SELECT 1 FROM cas_private.accounting_card_settlement_lines match
         JOIN journal_entries settlement ON settlement.id = match.journal_entry_id
