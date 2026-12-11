@@ -1,16 +1,17 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, gt, inArray, lt } from "drizzle-orm";
 import {
-  db, appointmentsTable as legacy, clientsTable, salesTable, staffTable, organizationsTable,
-  organizationBookingsTable as bookings, organizationMembershipsTable as memberships,
+  db, appointmentsTable as legacy, clientsTable, staffTable, organizationsTable,
+  organizationBookingsTable as bookings, organizationMembershipsTable as memberships, organizationBookingLedgerTable as archive,
   organizationModulesTable, organizationRoles, organizationServiceCatalogTable as catalog,
 } from "@workspace/db";
+import { bookingLedgerEvidence, type EvidenceReason, type Snapshot } from "./stage4-booking-ledger";
 import { activeCalendarBookings, bookingOccupiesCalendar, lockStaffCalendar } from "../../artifacts/api-server/src/services/platform-calendar";
 
 type BookingCopy = Omit<typeof bookings.$inferInsert, "id" | "requestKey">;
 type Issue = {
   id: number;
-  reason: "missing" | "assigned_elsewhere" | "payment_or_online" | "service_unmapped" |
+  reason: "missing" | "assigned_elsewhere" | EvidenceReason | "service_unmapped" |
     "staff_unmapped" | "invalid_time" | "calendar_conflict" | "batch_conflict";
 };
 
@@ -50,9 +51,6 @@ export async function rehearseAppointmentTransfer({
     const copies = await tx.select({ id: bookings.sourceAppointmentId, organizationId: bookings.organizationId }).from(bookings)
       .where(inArray(bookings.sourceAppointmentId, ids));
     const assigned = new Map(copies.map((row) => [row.id, row.organizationId]));
-    const linkedSales = await tx.select({ id: salesTable.appointmentId }).from(salesTable).where(inArray(salesTable.appointmentId, ids));
-    const paid = new Set(linkedSales.map((row) => row.id));
-
     if (mode === "apply") {
       const calendars = [...new Set(source.filter((row) => bookingOccupiesCalendar(row.appointment.status))
         .map((row) => row.appointment.staffId))].sort((a, b) => a - b);
@@ -69,7 +67,7 @@ export async function rehearseAppointmentTransfer({
     const staffMap = new Map(staff.map((row) => [row.id, row]));
     const blocked: Issue[] = [];
     const alreadyImported: number[] = [];
-    const candidates: Array<{ id: number; staffId: number; startsAt: Date; endsAt: Date; occupies: boolean; value: BookingCopy }> = [];
+    const candidates: Array<{ id: number; staffId: number; startsAt: Date; endsAt: Date; occupies: boolean; value: BookingCopy; entries: Snapshot[] }> = [];
     const now = new Date();
 
     for (const id of ids) {
@@ -78,10 +76,6 @@ export async function rehearseAppointmentTransfer({
       if (assigned.has(id)) { blocked.push({ id, reason: "assigned_elsewhere" }); continue; }
       if (!row) { blocked.push({ id, reason: "missing" }); continue; }
       const appt = row.appointment;
-      if (appt.bookingSource !== "staff" || appt.paymentStatus !== "unpaid" || appt.paymentProvider ||
-          appt.paymentReference || appt.publicToken || paid.has(id)) {
-        blocked.push({ id, reason: "payment_or_online" }); continue;
-      }
       const startsAt = dubaiTime(appt.date, appt.startTime);
       const endsAt = dubaiTime(appt.date, appt.endTime);
       if (!startsAt || !endsAt || startsAt >= endsAt) { blocked.push({ id, reason: "invalid_time" }); continue; }
@@ -95,10 +89,13 @@ export async function rehearseAppointmentTransfer({
       if (!assignee || (upcoming && (!assignee.active || !assignee.member))) {
         blocked.push({ id, reason: "staff_unmapped" }); continue;
       }
+      const evidence = await bookingLedgerEvidence(tx, appt);
+      if ("reason" in evidence) { blocked.push({ id, reason: evidence.reason }); continue; }
       candidates.push({
-        id, staffId: appt.staffId, startsAt, endsAt, occupies,
+        id, staffId: appt.staffId, startsAt, endsAt, occupies, entries: evidence.entries,
         value: {
-          organizationId: org.id, sourceAppointmentId: id, sourceStatus: appt.status, staffId: appt.staffId,
+          organizationId: org.id, sourceAppointmentId: id, sourceStatus: appt.status, sourceChannel: appt.bookingSource,
+          sourcePaymentStatus: appt.paymentStatus, staffId: appt.staffId,
           serviceId: service.id, serviceName: service.name, customerName: row.customerName,
           price: appt.totalPrice, currency: service.currency, startsAt, endsAt, createdAt: appt.createdAt,
         },
@@ -123,10 +120,17 @@ export async function rehearseAppointmentTransfer({
 
     const canApply = blocked.length === 0;
     if (mode === "apply" && canApply && ready.length) {
-      await tx.insert(bookings).values(ready.map((row) => ({ ...row.value, requestKey: randomUUID() })));
+      const created = await tx.insert(bookings).values(ready.map((row) => ({ ...row.value, requestKey: randomUUID() })))
+        .returning({ id: bookings.id, sourceAppointmentId: bookings.sourceAppointmentId });
+      const bookingIds = new Map(created.map((booking) => [booking.sourceAppointmentId, booking.id]));
+      const snapshots = ready.flatMap((row) => row.entries.map((entry) => ({
+        ...entry, organizationId: org.id, bookingId: bookingIds.get(row.id)!,
+      })));
+      if (snapshots.length) await tx.insert(archive).values(snapshots);
     }
     return {
       organization: org.slug, blocked, alreadyImported, canApply,
+      accountingEntries: mode === "apply" && !canApply ? 0 : ready.reduce((total, row) => total + row.entries.length, 0),
       ready: ready.map((row) => row.id),
       imported: mode === "apply" && canApply ? ready.map((row) => row.id) : [],
     };

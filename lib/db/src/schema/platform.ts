@@ -1,9 +1,9 @@
 import { sql } from "drizzle-orm";
-import { boolean, check, foreignKey, index, integer, jsonb, numeric, primaryKey, serial, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
+import { boolean, check, date, foreignKey, index, integer, jsonb, numeric, primaryKey, serial, text, timestamp, unique, uuid } from "drizzle-orm/pg-core";
 import { casPrivateSchema } from "./sessions";
 import { staffTable } from "./staff";
 import { servicesTable } from "./services";
-import { appointmentStatusEnum } from "./appointments";
+import { appointmentPaymentStatusEnum, appointmentStatusEnum, bookingSourceEnum } from "./appointments";
 
 export const organizationRoles = ["owner", "manager", "member"] as const;
 export const platformModules = ["salon", "accounting", "crm"] as const;
@@ -79,6 +79,8 @@ export const organizationBookingsTable = casPrivateSchema.table("organization_bo
   requestKey: uuid("request_key").notNull(),
   sourceAppointmentId: integer("source_appointment_id").unique(),
   sourceStatus: text("source_status", { enum: appointmentStatusEnum.enumValues }),
+  sourceChannel: text("source_channel", { enum: bookingSourceEnum.enumValues }),
+  sourcePaymentStatus: text("source_payment_status", { enum: appointmentPaymentStatusEnum.enumValues }),
   customerName: text("customer_name").notNull(),
   serviceName: text("service_name").notNull(),
   price: numeric("price", { precision: 10, scale: 2 }).notNull(),
@@ -100,9 +102,37 @@ export const organizationBookingsTable = casPrivateSchema.table("organization_bo
     columns: [table.organizationId, table.staffId],
     foreignColumns: [organizationMembershipsTable.organizationId, organizationMembershipsTable.staffId],
   }),
+  unique("organization_bookings_org_id_unique").on(table.organizationId, table.id),
   unique("organization_bookings_request_unique").on(table.organizationId, table.requestKey),
   index("organization_bookings_staff_start_idx").on(table.organizationId, table.staffId, table.startsAt),
   index("organization_bookings_start_idx").on(table.organizationId, table.startsAt),
   check("organization_bookings_valid_time", sql`${table.endsAt} > ${table.startsAt}`),
   check("organization_bookings_source_pair", sql`(${table.sourceAppointmentId} IS NULL) = (${table.sourceStatus} IS NULL)`),
+]);
+
+export type BookingLedgerLine = {
+  accountCode: string;
+  accountName: string;
+  debit: string;
+  credit: string;
+  taxCode: string | null;
+};
+
+export const organizationBookingLedgerTable = casPrivateSchema.table("organization_booking_ledger", {
+  id: serial("id").primaryKey(),
+  organizationId: integer("organization_id").notNull(),
+  bookingId: integer("booking_id").notNull(),
+  sourceJournalId: integer("source_journal_id").notNull().unique(),
+  reversesSourceJournalId: integer("reverses_source_journal_id"),
+  entryDate: date("entry_date").notNull(),
+  kind: text("kind", { enum: ["sale", "deposit", "deposit_refund", "deposit_expiry", "reversal"] }).notNull(),
+  status: text("status", { enum: ["posted", "reversed"] }).notNull(),
+  lines: jsonb("lines").$type<BookingLedgerLine[]>().notNull(),
+}, (table) => [
+  foreignKey({
+    name: "organization_booking_ledger_booking_fk",
+    columns: [table.organizationId, table.bookingId],
+    foreignColumns: [organizationBookingsTable.organizationId, organizationBookingsTable.id],
+  }),
+  index("organization_booking_ledger_booking_idx").on(table.organizationId, table.bookingId),
 ]);

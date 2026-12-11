@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
-import { and, eq, count } from "drizzle-orm";
+import { and, eq, count, inArray } from "drizzle-orm";
 import {
   db, pool, staffTable, organizationsTable, organizationMembershipsTable,
   organizationModulesTable, organizationFeaturesTable, organizationSettingsAuditTable,
-  appointmentsTable, clientsTable, salesTable, organizationBookingsTable, organizationServiceCatalogTable, serviceCategoriesTable, servicesTable,
+  accountsTable, appointmentsTable, clientsTable, salesTable, organizationBookingLedgerTable, organizationBookingsTable,
+  journalEntriesTable, journalLinesTable, counterpartiesTable, accountingPrepaidBalancesTable, accountingPrepaidMovementsTable,
+  accountingCardSettlementLinesTable, organizationServiceCatalogTable, serviceCategoriesTable, servicesTable,
 } from "@workspace/db";
+import { postSaleTx } from "../../artifacts/api-server/src/services/accounting";
 import { rehearseServiceCatalogTransfer } from "./stage4-catalog-migration";
 import { rehearseAppointmentTransfer } from "./stage4-appointment-migration";
 
@@ -227,7 +230,7 @@ async function main() {
       { ...migrationBase, startTime: "14:45", endTime: "15:15" },
       { ...migrationBase, startTime: "11:00", endTime: "11:30", status: "cancelled" },
       { ...migrationBase, startTime: "11:00", endTime: "11:30", status: "completed" },
-      { ...migrationBase, bookingSource: "online" },
+      { ...migrationBase, bookingSource: "online", paymentStatus: "pending" },
       migrationBase,
       { ...migrationBase, staffId: second.id },
       { ...migrationBase, serviceId: thirdService.id },
@@ -249,7 +252,7 @@ async function main() {
   assert.equal(rejectedBatch.canApply, false);
   assert.deepEqual(rejectedBatch.imported, []);
   assert.deepEqual(new Map(rejectedBatch.blocked.map((row) => [row.id, row.reason])), new Map([
-    [colliding.id, "batch_conflict"], [online.id, "payment_or_online"], [paymentLinked.id, "payment_or_online"],
+    [colliding.id, "batch_conflict"], [online.id, "payment_details_invalid"], [paymentLinked.id, "journal_missing"],
     [wrongStaff.id, "staff_unmapped"], [wrongService.id, "service_unmapped"], [invalidTime.id, "invalid_time"], [2147483647, "missing"],
   ]));
   assert.equal((await db.select().from(organizationBookingsTable)).length, 6);
@@ -288,6 +291,117 @@ async function main() {
   assert.equal(original.status, "confirmed");
   assert.equal(original.startTime, "14:00");
   console.log("STAGE4_APPOINTMENT_REHEARSAL_PASS");
+
+  const providerReference = `mock_cs_stage4_${suffix}`;
+  const publicToken = randomUUID();
+  const [onlinePaid, onlinePending, paidStaff, invalidJournal, missingReceipt, duplicateReference] =
+    await db.insert(appointmentsTable).values([
+      { ...migrationBase, startTime: "16:00", endTime: "17:00", bookingSource: "online", paymentStatus: "paid",
+        paymentProvider: "mock", paymentReference: providerReference, publicToken },
+      { ...migrationBase, startTime: "17:00", endTime: "18:00", bookingSource: "online", paymentStatus: "pending",
+        paymentProvider: "stripe", paymentReference: `cs_test_pending_${suffix}`, publicToken: randomUUID() },
+      { ...migrationBase, startTime: "18:00", endTime: "19:00", paymentStatus: "paid", status: "completed" },
+      { ...migrationBase, startTime: "19:00", endTime: "20:00", paymentStatus: "paid" },
+      { ...migrationBase, startTime: "20:00", endTime: "21:00", bookingSource: "online", paymentStatus: "paid",
+        paymentProvider: "mock", paymentReference: `mock_cs_missing_${suffix}` },
+      { ...migrationBase, bookingSource: "online", paymentStatus: "pending", paymentProvider: "stripe", paymentReference: `cs_test_pending_${suffix}` },
+    ]).returning();
+  const duplicate = await rehearseAppointmentTransfer({ organizationSlug: alpha.slug, appointmentIds: [onlinePending.id], mode: "preview" });
+  assert.deepEqual(duplicate.blocked, [{ id: onlinePending.id, reason: "payment_details_invalid" }]);
+  await db.delete(appointmentsTable).where(eq(appointmentsTable.id, duplicateReference.id));
+  const [paidSale, brokenSale] = await db.insert(salesTable).values([paidStaff, invalidJournal].map((appointment) => ({
+    clientId: legacyClient.id, staffId: first.id, appointmentId: appointment.id,
+    subtotal: appointment.totalPrice, total: appointment.totalPrice, paymentMethod: "cash" as const,
+  }))).returning();
+  const paidJournalId = await db.transaction((tx) => postSaleTx(tx, paidSale.id, first.id));
+  const [payout] = await db.insert(journalEntriesTable).values({
+    description: "Fixture shared payout", entryDate: legacyDate, referenceType: "accounting_card_settlement", source: "bank", status: "draft",
+  }).returning();
+  const [receipt] = await db.select().from(journalLinesTable).where(eq(journalLinesTable.journalEntryId, paidJournalId)).orderBy(journalLinesTable.id);
+  await db.insert(accountingCardSettlementLinesTable).values({ journalEntryId: payout.id, receiptLineId: receipt.id });
+  const shared = await rehearseAppointmentTransfer({ organizationSlug: alpha.slug, appointmentIds: [paidStaff.id], mode: "preview" });
+  assert.deepEqual(shared.blocked, [{ id: paidStaff.id, reason: "shared_accounting" }]);
+  await db.delete(accountingCardSettlementLinesTable).where(eq(accountingCardSettlementLinesTable.journalEntryId, payout.id));
+  const accountIds = new Map((await db.select().from(accountsTable).where(inArray(accountsTable.code, ["1000", "1010", "2400"])))
+    .map((account) => [account.code, account.id]));
+  const [brokenJournal] = await db.insert(journalEntriesTable).values({
+    description: "Unbalanced appointment fixture", entryDate: legacyDate, referenceType: "sale", referenceId: brokenSale.id, source: "sale",
+  }).returning();
+  await db.insert(journalLinesTable).values({
+    journalEntryId: brokenJournal.id, accountId: accountIds.get("1000")!, debit: "120.30",
+  });
+  const [customer] = await db.insert(counterpartiesTable).values({
+    type: "customer", name: legacyClient.name, clientId: legacyClient.id,
+  }).returning();
+  const [depositJournal] = await db.insert(journalEntriesTable).values({
+    description: "Sandbox received deposit", entryDate: legacyDate, referenceType: "accounting_prepaid_balance",
+    referenceId: onlinePaid.id, source: "prepaid",
+  }).returning();
+  await db.insert(journalLinesTable).values([
+    { journalEntryId: depositJournal.id, accountId: accountIds.get("1010")!, debit: "120.30" },
+    { journalEntryId: depositJournal.id, accountId: accountIds.get("2400")!, credit: "120.30", counterpartyId: customer.id },
+  ]);
+  const [deposit] = await db.insert(accountingPrepaidBalancesTable).values({
+    kind: "deposit", reference: `MOCK-BOOKING-${onlinePaid.id}`, operationalSaleId: onlinePaid.id,
+    counterpartyId: customer.id, customerName: legacyClient.name, originalAmount: "120.30",
+    liabilityAccountId: accountIds.get("2400")!, journalEntryId: depositJournal.id,
+  }).returning();
+  const [refund] = await db.insert(journalEntriesTable).values({
+    description: "Sandbox deposit refund", entryDate: legacyDate, referenceType: "accounting_prepaid_movement",
+    referenceId: deposit.id, source: "prepaid", status: "reversed",
+  }).returning();
+  const [reversal] = await db.insert(journalEntriesTable).values({
+    description: "Reverse sandbox refund", entryDate: legacyDate, referenceType: "accounting_prepaid_movement",
+    referenceId: deposit.id, reversalOfId: refund.id, source: "reversal",
+  }).returning();
+  await db.insert(journalLinesTable).values([
+    { journalEntryId: refund.id, accountId: accountIds.get("2400")!, debit: "30.00" },
+    { journalEntryId: refund.id, accountId: accountIds.get("1000")!, credit: "30.00" },
+    { journalEntryId: reversal.id, accountId: accountIds.get("2400")!, credit: "30.00" },
+    { journalEntryId: reversal.id, accountId: accountIds.get("1000")!, debit: "30.00" },
+  ]);
+  await db.insert(accountingPrepaidMovementsTable).values({
+    requestKey: randomUUID(), balanceId: deposit.id, movement: "refund", amount: "30.00", journalEntryId: refund.id,
+  });
+  const journalCount = (await db.select({ total: count() }).from(journalEntriesTable))[0].total;
+  const onlineMigration = { organizationSlug: alpha.slug, appointmentIds: [onlinePaid.id, onlinePending.id, paidStaff.id] };
+  const invalidPaymentRun = await rehearseAppointmentTransfer({
+    organizationSlug: alpha.slug, appointmentIds: [onlinePaid.id, invalidJournal.id, missingReceipt.id], mode: "apply",
+  });
+  assert.deepEqual(invalidPaymentRun.blocked, [
+    { id: invalidJournal.id, reason: "journal_unbalanced" }, { id: missingReceipt.id, reason: "journal_missing" },
+  ]);
+  assert.equal(invalidPaymentRun.accountingEntries, 0);
+  assert.equal((await db.select().from(organizationBookingLedgerTable)).length, 0);
+  const paymentPreview = await rehearseAppointmentTransfer({ ...onlineMigration, mode: "preview" });
+  assert.equal(paymentPreview.canApply, true);
+  assert.equal(paymentPreview.accountingEntries, 4);
+  assert.equal((await db.select().from(organizationBookingLedgerTable)).length, 0);
+  const paymentAttempts = await Promise.all(Array.from({ length: 2 }, () => rehearseAppointmentTransfer({ ...onlineMigration, mode: "apply" })));
+  assert.deepEqual(paymentAttempts.flatMap((row) => row.imported), onlineMigration.appointmentIds);
+  assert.deepEqual(paymentAttempts.flatMap((row) => row.alreadyImported), onlineMigration.appointmentIds);
+  const paymentCopies = await db.select().from(organizationBookingsTable)
+    .where(inArray(organizationBookingsTable.sourceAppointmentId, onlineMigration.appointmentIds));
+  const onlineCopy = paymentCopies.find((row) => row.sourceAppointmentId === onlinePaid.id)!;
+  const saleCopy = paymentCopies.find((row) => row.sourceAppointmentId === paidStaff.id)!;
+  const paymentList = await expectStatus<Array<{ sourceChannel?: string; sourcePaymentStatus?: string }>>(
+    await request(alphaBookings + migrationRange, owner), 200,
+  );
+  assert.equal(paymentList.some((row) => row.sourceChannel === "online" && row.sourcePaymentStatus === "pending"), true);
+  assert.ok(!JSON.stringify(paymentList).includes(providerReference) && !JSON.stringify(paymentList).includes(publicToken));
+  await expectStatus(await request(`${alphaBookings}/${onlineCopy.id}/cancel`, owner, "POST"), 409);
+  const ledgerPath = `${alphaBookings}/${onlineCopy.id}/ledger`;
+  type ArchivedJournal = { kind: string; status: string; lines: Array<{ accountCode: string; debit: string; credit: string }> };
+  const snapshots = await expectStatus<ArchivedJournal[]>(await request(ledgerPath, owner), 200);
+  assert.deepEqual(snapshots.map((row) => [row.kind, row.status]), [["deposit", "posted"], ["deposit_refund", "reversed"], ["reversal", "posted"]]);
+  assert.ok(snapshots[0].lines.some((line) => line.accountCode === "2400" && line.credit === "120.30"));
+  const [saleLedger] = await expectStatus<ArchivedJournal[]>(await request(`${alphaBookings}/${saleCopy.id}/ledger`, owner), 200);
+  assert.ok(saleLedger.lines.some((line) => line.accountCode === "1000" && line.debit === "120.30"));
+  await expectStatus(await request(ledgerPath, admin), 404);
+  await expectStatus(await request(`${betaBookings}/${onlineCopy.id}/ledger`, admin), 403);
+  assert.equal((await db.select({ total: count() }).from(journalEntriesTable))[0].total, journalCount);
+  assert.equal((await db.select().from(organizationBookingLedgerTable)).length, 4);
+  console.log("STAGE4_BOOKING_ACCOUNTING_REHEARSAL_PASS");
 
   await db.update(organizationModulesTable).set({ enabled: false }).where(and(
     eq(organizationModulesTable.organizationId, beta.id), eq(organizationModulesTable.module, "salon"),

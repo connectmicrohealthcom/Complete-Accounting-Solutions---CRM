@@ -3,6 +3,7 @@ import { and, eq, inArray, isNull, gt, lt } from "drizzle-orm";
 import { z } from "zod/v4";
 import {
   db, staffTable, organizationRoles, organizationBookingsTable as bookings,
+  organizationBookingLedgerTable as archive, organizationModulesTable,
   organizationMembershipsTable as memberships, organizationServiceCatalogTable as services,
 } from "@workspace/db";
 import { activeCalendarBookings, bookingOccupiesCalendar, lockStaffCalendar } from "../services/platform-calendar";
@@ -122,6 +123,31 @@ router.post(path, async (req, res) => {
   else sendError(res, result.status, "message" in result ? result.message : undefined);
 });
 
+router.get(`${path}/:id/ledger`, async (req, res) => {
+  const slug = organizationSlug.safeParse(req.params.slug);
+  const bookingId = id.safeParse(Number(req.params.id));
+  if (!slug.success || !bookingId.success) { sendError(res, 404); return; }
+  const result = await db.transaction(async (tx) => {
+    const scope = await bookingScope(tx, req.session.staffId!, slug.data);
+    if (scope.status !== 200) return scope;
+    if (!canManageOrganization(scope.org.role)) return { status: 403 as const };
+    const organizationId = scope.org.id;
+    const [accounting] = await tx.select({ enabled: organizationModulesTable.enabled }).from(organizationModulesTable)
+      .where(and(eq(organizationModulesTable.organizationId, organizationId), eq(organizationModulesTable.module, "accounting"))).for("share");
+    if (!accounting?.enabled) return { status: 403 as const };
+    const [booking] = await tx.select({ id: bookings.id }).from(bookings)
+      .where(and(eq(bookings.organizationId, organizationId), eq(bookings.id, bookingId.data)));
+    if (!booking) return { status: 404 as const };
+    const entries = await tx.select({
+      id: archive.id, kind: archive.kind, status: archive.status, entryDate: archive.entryDate, lines: archive.lines,
+    }).from(archive).where(and(eq(archive.organizationId, organizationId), eq(archive.bookingId, booking.id)))
+      .orderBy(archive.entryDate, archive.id);
+    return { status: 200 as const, entries };
+  });
+  if ("entries" in result) res.json(result.entries);
+  else sendError(res, result.status);
+});
+
 router.post(`${path}/:id/cancel`, async (req, res) => {
   const slug = organizationSlug.safeParse(req.params.slug);
   const bookingId = id.safeParse(Number(req.params.id));
@@ -135,6 +161,11 @@ router.post(`${path}/:id/cancel`, async (req, res) => {
     const filter = and(eq(bookings.organizationId, scope.org.id), eq(bookings.id, bookingId.data));
     const [booking] = await tx.select().from(bookings).where(filter);
     if (!booking) return { status: 404 as const };
+    const [entry] = await tx.select({ id: archive.id }).from(archive)
+      .where(and(eq(archive.organizationId, scope.org.id), eq(archive.bookingId, booking.id))).limit(1);
+    if (booking.sourceChannel === "online" || entry || (booking.sourcePaymentStatus && booking.sourcePaymentStatus !== "unpaid")) {
+      return { status: 409 as const, message: "This imported booking must be handled in the original booking or payment workflow." };
+    }
     if (!bookingOccupiesCalendar(booking.sourceStatus)) return { status: 409 as const, message: "This historical appointment is already closed." };
     await lockStaffCalendar(tx, scope.org.id, booking.staffId);
     const [updated] = await tx.update(bookings).set({ cancelledAt: new Date(), cancelledBy: actor })
