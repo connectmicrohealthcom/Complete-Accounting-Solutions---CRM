@@ -5,6 +5,7 @@ import { Input } from "@/components/ui/input";
 
 type Account = { id: number; code: string; name: string };
 type Balance = { id: number; kind: keyof typeof kinds; customerName: string; counterpartyId: number | null; reference: string; date: string; remaining: string; originalAmount: string; expiryDate: string | null; journalEntryId: number };
+type BookingPayment = { id: number; reference: string; date: string; customerName: string; amount: string };
 type Invoice = { id: number; heading: string; date: string; available: string };
 type Movement = { id: number; movement: string; amount: string; date: string; journalEntryId: number; status: string };
 const kinds = { deposit: "Booking deposit", gift_card: "Gift card", wallet: "Wallet credit", package: "Package", membership: "Membership" };
@@ -24,9 +25,15 @@ export function PrepaidLedger({ request, accounts, onLedgerChange }: {
   const [selected, setSelected] = useState<number | null>(null);
   const [movement, setMovement] = useState("use");
   const [formKey, setFormKey] = useState(0);
+  const [bookingId, setBookingId] = useState<number | null>(null);
   const [reverseId, setReverseId] = useState<number | null>(null);
   const last = useRef<{ fields: string; key: string } | null>(null);
   const data = useQuery({ queryKey: key, queryFn: () => request<{ balances: Balance[]; funds: Account[]; customers: Array<{ id: number; name: string }> }>(route) });
+  const bookingPayments = useQuery({
+    queryKey: [...key, "booking-payments"],
+    queryFn: () => request<BookingPayment[] | null>(`${route}/booking-payments`),
+  });
+  const booking = bookingPayments.data?.find((row) => row.id === bookingId);
   const balance = data.data?.balances.find((item) => item.id === selected);
   const history = useQuery({ queryKey: [...key, selected], queryFn: () => request<Movement[]>(`${route}/${selected}/movements`), enabled: !!selected });
   const invoices = useQuery({
@@ -55,6 +62,16 @@ export function PrepaidLedger({ request, accounts, onLedgerChange }: {
       last.current = null;
       if (variables.url === route) { setCustomerId(""); setCustomerName(""); }
       setFormKey((value) => value + 1);
+      await refresh();
+    },
+  });
+  const approveBooking = useMutation({
+    mutationFn: (id: number) => request<{ id: number }>(`${route}/booking-payments/${id}/approve`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ confirmed: true }),
+    }),
+    onSuccess: async ({ id }) => {
+      setBookingId(null);
+      setSelected(id);
       await refresh();
     },
   });
@@ -87,6 +104,31 @@ export function PrepaidLedger({ request, accounts, onLedgerChange }: {
     {save.error && <p role="alert" className="text-sm text-destructive">{save.error.message}</p>}
     {save.isSuccess && <p role="status" className="text-sm">Prepaid entry saved.</p>}
     {reversal.error && <p role="alert" className="text-sm text-destructive">{reversal.error.message}</p>}
+    {bookingPayments.error && <p role="alert" className="text-sm text-destructive">{bookingPayments.error.message}</p>}
+    {bookingPayments.data && <section className="space-y-3 rounded-xl border p-4">
+      <h2 className="font-medium">Test booking payments</h2>
+      {bookingPayments.data.length ? <label className="block space-y-1 text-sm">Paid booking
+        <select className={selectClass} value={bookingId ?? ""} disabled={approveBooking.isPending} onChange={(event) => {
+          setBookingId(Number(event.target.value) || null);
+          approveBooking.reset();
+        }}>
+          <option value="">Choose a booking payment</option>
+          {bookingPayments.data.map((row) => <option key={row.id} value={row.id}>
+            #{row.id} · {row.customerName} · AED {row.amount} · {row.date}
+          </option>)}
+        </select>
+      </label> : <p className="text-sm text-muted-foreground">No test booking payments await approval.</p>}
+      {booking && <form className="space-y-2" key={booking.id} onSubmit={(event) => {
+        event.preventDefault();
+        approveBooking.mutate(booking.id);
+      }}>
+        <p className="text-sm">Payment reference {booking.reference}</p>
+        <label className="flex items-center gap-2 text-sm"><input type="checkbox" required /> I verified this payment should be recorded as a booking deposit.</label>
+        <Button type="submit" disabled={approveBooking.isPending}>Approve deposit</Button>
+      </form>}
+      {approveBooking.error && <p role="alert" className="text-sm text-destructive">{approveBooking.error.message}</p>}
+      {approveBooking.isSuccess && <p role="status" className="text-sm">Booking deposit approved.</p>}
+    </section>}
     <form key={`open-${formKey}`} className="space-y-3 rounded-xl border p-4" onSubmit={(event) => submit(event, "open")}>
       <h2 className="font-medium">Record prepaid money received</h2>
       <fieldset className="grid gap-3 sm:grid-cols-2" disabled={save.isPending}>

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
 import pg from "pg";
+import { db, pool as expiryPool, staffTable, workingHoursTable } from "@workspace/db";
+import { runSalonPrepaidExpiry } from "../../artifacts/api-server/src/services/accounting-prepaid-movements";
 import { smokeAccountingPayments } from "./stage3-payments-smoke";
 
 const base=process.env.SMOKE_BASE_URL??"http://127.0.0.1:5001";
@@ -837,13 +839,27 @@ async function main(){
  });
  const expiredBalances = await request<typeof balancesAfterPurchase>(prepaidRoute);
  const expiredPackage = expiredBalances.balances.find((row) => row.reference === `SALON-PACKAGE-${expiredPurchase.id}`)!;
- await expectStatus(await post(`${prepaidRoute}/${expiredPackage.id}/movements`, {
-   date: auditDate, amount: "98.00", movement: "expiry", reason: "Confirmed expiry test",
-   accountId: revenue.id, requestKey: randomUUID(), confirmed: true,
- }), 201, "Release a fully expired package liability");
- assert.equal((await request<typeof balancesAfterPurchase>(prepaidRoute)).balances.find((row) => row.id === expiredPackage.id)?.remaining, "0.00");
-
-
+ const extensionPurchase = await request<{ id: number; expiryDate: string }>("/api/client-packages", {
+   method: "POST", body: JSON.stringify({ packageId: autoPackage.id, clientId: expiryClient.id, purchaseDate: dateBefore(60) }),
+ });
+ const extensionBalance = (await request<typeof balancesAfterPurchase>(prepaidRoute)).balances.find(
+   (row) => row.reference === `SALON-PACKAGE-${extensionPurchase.id}`,
+ )!;
+ const extendedDate = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
+ await expectStatus(await post(`${prepaidRoute}/${extensionBalance.id}/extend`, {
+   previousExpiryDate: extensionPurchase.expiryDate, expiryDate: extendedDate, reason: "Customer accommodation",
+ }), 200, "Extend an unused package before scheduled expiry");
+ const scans = await Promise.all([runSalonPrepaidExpiry(), runSalonPrepaidExpiry()]);
+ assert.deepEqual(scans.flatMap((scan) => scan.deferred), []);
+ assert.deepEqual(scans.flatMap((scan) => scan.posted), [expiredPackage.id]);
+ const afterExpiry = await request<typeof balancesAfterPurchase>(prepaidRoute);
+ assert.equal(afterExpiry.balances.find((row) => row.id === expiredPackage.id)?.remaining, "0.00");
+ assert.equal(afterExpiry.balances.find((row) => row.id === extensionBalance.id)?.remaining, "98.00");
+ const expiryMovements = await request<Array<{ movement: string; status: string }>>(`${prepaidRoute}/${expiredPackage.id}/movements`);
+ assert.equal(expiryMovements.filter((row) => row.movement === "expiry" && row.status === "posted").length, 1);
+ assert.deepEqual((await runSalonPrepaidExpiry()).posted, []);
+ await expectStatus(await post(`/api/client-packages/${extensionPurchase.id}/use`, { serviceId: automationService.id }),
+   200, "Use the package in the salon after a ledger expiry extension");
 
  const giftBefore = await request<typeof balancesAfterPurchase>(prepaidRoute);
  const operationalGift = giftBefore.balances.find((row) => row.reference === `SALON-GIFT_CARD-${gift.id}`)!;
@@ -861,7 +877,52 @@ async function main(){
  }), 201, "Refund the remaining gift card and remove unspent face value from the wallet");
  assert.equal((await request<{ balance: number }>(walletPath)).balance, 0);
 
+ const [bookingStaff] = await db.insert(staffTable).values({
+   name: "Stage 3 booking stylist", email: `stage3-booking-${randomUUID()}@test.local`,
+   passwordHash: "not-used", role: "stylist", isActive: true,
+ }).returning();
+ const bookingDate = new Date(Date.now() + 36 * 3_600_000).toISOString().slice(0, 10);
+ await db.insert(workingHoursTable).values({
+   staffId: bookingStaff.id, dayOfWeek: new Date(`${bookingDate}T12:00:00Z`).getUTCDay(), startTime: "09:00", endTime: "18:00",
+ });
+ const booked = await request<{ appointmentId: number; paymentStatus: string }>("/api/public/booking", {
+   method: "POST", body: JSON.stringify({
+     name: "Stage 3 booking customer", phone: "0500000036", staffId: bookingStaff.id,
+     serviceId: automationService.id, date: bookingDate, startTime: "10:00",
+   }),
+ });
+ assert.equal(booked.paymentStatus, "paid");
+ const bookingRoute = `${prepaidRoute}/booking-payments`;
+ const pendingBookings = await request<Array<{ id: number; amount: string }>>(bookingRoute);
+ assert.equal(pendingBookings.find((row) => row.id === booked.appointmentId)?.amount, "100.00");
+ const bookingApproval = `${bookingRoute}/${booked.appointmentId}/approve`;
+ await expectStatus(await post(bookingApproval, {}), 400, "Require accountant confirmation for the booking payment");
+ await expectStatus(await managerRequest(bookingApproval, {
+   method: "POST", body: JSON.stringify({ confirmed: true }),
+ }), 403, "Require permission to approve booking payments");
+ const bookingApprovals = await Promise.all([post(bookingApproval, { confirmed: true }), post(bookingApproval, { confirmed: true })]);
+ assert.deepEqual(bookingApprovals.map((response) => response.status).sort(), [200, 201]);
+ const bookingIds = await Promise.all(bookingApprovals.map((response) => response.json() as Promise<{ id: number }>));
+ assert.equal(bookingIds[0].id, bookingIds[1].id);
+ assert.ok(!(await request<typeof pendingBookings>(bookingRoute)).some((row) => row.id === booked.appointmentId));
+ type PostedBookingDeposit = { balances: Array<{ id: number; customerName: string; counterpartyId: number; remaining: string }> };
+ const bookingDeposit = (await request<PostedBookingDeposit>(prepaidRoute)).balances.find((row) => row.id === bookingIds[0].id)!;
+ assert.equal(bookingDeposit.remaining, "100.00");
+ const bookingInvoiceResponse = await post(draftsPath, {
+   ...invoiceInput, requestKey: randomUUID(), partyName: bookingDeposit.customerName, counterpartyId: bookingDeposit.counterpartyId,
+   documentDate: auditDate, dueDate: auditDate, lines: [{ description: "Booking service", amount: "125.00" }],
+ });
+ await expectStatus(bookingInvoiceResponse, 201, "Create an invoice for the booked customer");
+ const bookingInvoice = await bookingInvoiceResponse.json() as TaxDocument;
+ await expectStatus(await post(`${draftsPath}/${bookingInvoice.id}/post`, {
+   version: bookingInvoice.version, ledgerAccountId: revenue.id,
+ }), 200, "Post the booked customer's invoice");
+ await expectStatus(await post(`${prepaidRoute}/${bookingDeposit.id}/apply`, {
+   invoiceId: bookingInvoice.id, date: auditDate, amount: "75.00", requestKey: randomUUID(), confirmed: true,
+ }), 201, "Apply part of the approved booking deposit to the customer's invoice");
+ assert.equal((await request<PostedBookingDeposit>(prepaidRoute)).balances.find((row) => row.id === bookingDeposit.id)?.remaining, "25.00");
+
  await request("/api/auth/logout",{method:"POST"});
  console.log("STAGE3_SMOKE_PASS");
 }
-main().catch(e=>{console.error(e);process.exit(1);});
+main().catch(e=>{console.error(e);process.exitCode=1;}).finally(() => expiryPool.end());

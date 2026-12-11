@@ -3,11 +3,14 @@ import { Router, type IRouter, type Response } from "express";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   accountingPrepaidBalancesTable as balances, accountingPrepaidMovementsTable as movements,
-  accountingCreditsTable as credits, accountingDocumentDraftsTable as documents, counterpartiesTable, accountsTable, clientsTable, giftCardsTable, walletTransactionsTable, db, journalEntriesTable as journals, journalLinesTable as lines, prepaidKinds,
+  accountingCreditsTable as credits, accountingDocumentDraftsTable as documents, counterpartiesTable, accountsTable, clientPackagesTable, clientMembershipsTable, giftCardsTable, appointmentsTable, clientsTable, db, journalEntriesTable as journals, journalLinesTable as lines, prepaidKinds,
 } from "@workspace/db";
 import { assertOpenPeriod, audit, CLOSED_PERIOD_MESSAGE, ensureDefaultAccounts, isCalendarDate, parseLedgerAmount } from "../services/accounting";
 import { requireAccountingAccess } from "../services/accounting-access";
-import { openPaymentBalances, PaymentError, paymentFundsAccounts } from "../services/accounting-payments";
+import { canApprovePayment, openPaymentBalances, PaymentError, paymentFundsAccounts } from "../services/accounting-payments";
+import { lockPrepaidBalanceForExtension, postPrepaidMovement } from "../services/accounting-prepaid-movements";
+import { isMockPaymentMode } from "../services/payments";
+import { salonDate, salonPrepaidEnabled } from "../services/salon-prepaid";
 import { formatMoney } from "../services/document-vat";
 
 const router: IRouter = Router();
@@ -32,6 +35,76 @@ function handleError(error: unknown, res: Response) {
   }
   throw error;
 }
+
+const booking = appointmentsTable;
+const paidMockBooking = and(eq(booking.bookingSource, "online"), eq(booking.paymentStatus, "paid"),
+  eq(booking.paymentProvider, "mock"), sql`starts_with(${booking.paymentReference}, 'mock_cs_' || ${booking.id} || '_')`);
+const bookingDepositsEnabled = () => salonPrepaidEnabled() && isMockPaymentMode();
+
+router.get(`${path}/booking-payments`, async (_req, res) => {
+  if (!bookingDepositsEnabled()) { res.json(null); return; }
+  const rows = await db.select({
+    id: booking.id, date: booking.createdAt, reference: booking.paymentReference, amount: booking.totalPrice, customerName: clientsTable.name,
+  }).from(booking).innerJoin(clientsTable, eq(clientsTable.id, booking.clientId))
+    .leftJoin(balances, and(eq(balances.kind, "deposit"), eq(balances.operationalSaleId, booking.id)))
+    .where(and(paidMockBooking, sql`${balances.id} IS NULL`, sql`${booking.totalPrice} > 0`))
+    .orderBy(desc(booking.id)).limit(100);
+  res.json(rows.map((row) => ({ ...row, date: salonDate(row.date) })));
+});
+
+router.post(`${path}/booking-payments/:id/approve`, async (req, res) => {
+  if (!bookingDepositsEnabled()) { res.status(404).json({ error: "Booking payment testing is unavailable." }); return; }
+  const id = Number(req.params.id);
+  if (!validId(id) || req.body?.confirmed !== true) {
+    res.status(400).json({ error: "Confirm the received booking payment." }); return;
+  }
+  const actor = req.session.staffId!;
+  try {
+    const result = await db.transaction(async (tx) => {
+      if (!await canApprovePayment(tx, actor, req.session.role)) {
+        throw new PaymentError("Your administrator has not granted payment approval.", 403);
+      }
+      const [payment] = await tx.select().from(booking).where(and(eq(booking.id, id), paidMockBooking)).for("update");
+      if (!payment) throw new PaymentError("No confirmed test payment was found for this booking.", 404);
+      const [prior] = await tx.select({ id: balances.id }).from(balances)
+        .where(and(eq(balances.kind, "deposit"), eq(balances.operationalSaleId, id)));
+      if (prior) return { status: 200, id: prior.id };
+      const amount = parseLedgerAmount(payment.totalPrice);
+      if (!amount || amount.minorUnits <= 0n) throw new PaymentError("The booking amount must be greater than zero.", 400);
+      const date = salonDate(payment.createdAt);
+      await assertOpenPeriod(tx, date);
+      const [client] = await tx.select().from(clientsTable).where(eq(clientsTable.id, payment.clientId)).for("update");
+      if (!client) throw new PaymentError("The booking customer is missing.");
+      const customers = await tx.select().from(counterpartiesTable)
+        .where(and(eq(counterpartiesTable.type, "customer"), eq(counterpartiesTable.clientId, client.id))).limit(2);
+      if (customers.length > 1) throw new PaymentError("More than one accounting customer is linked to this salon client.");
+      const [customer] = customers.length ? customers : await tx.insert(counterpartiesTable)
+        .values({ type: "customer", name: client.name, clientId: client.id }).returning();
+      await ensureDefaultAccounts(tx);
+      const activeAccounts = await tx.select().from(accountsTable)
+        .where(and(inArray(accountsTable.code, ["1010", liabilityCodes.deposit]), eq(accountsTable.isActive, true)));
+      const funds = activeAccounts.find((account) => account.code === "1010" && account.type === "asset");
+      const liability = activeAccounts.find((account) => account.code === liabilityCodes.deposit && account.type === "liability");
+      if (!funds || !liability) throw new PaymentError("Card Clearing or Customer Advances is unavailable.");
+      const [entry] = await tx.insert(journals).values({
+        entryDate: date, description: `Test booking deposit #${id} · ${payment.paymentReference}`,
+        referenceType: "accounting_prepaid_balance", referenceId: id, source: "prepaid", createdBy: actor,
+      }).returning();
+      await tx.insert(lines).values([
+        { journalEntryId: entry.id, accountId: funds.id, debit: amount.decimal },
+        { journalEntryId: entry.id, accountId: liability.id, counterpartyId: customer.id, credit: amount.decimal },
+      ]);
+      const [created] = await tx.insert(balances).values({
+        kind: "deposit", reference: `MOCK-BOOKING-${id}`, operationalSaleId: id,
+        counterpartyId: customer.id, customerName: customer.name, originalAmount: amount.decimal,
+        liabilityAccountId: liability.id, journalEntryId: entry.id,
+      }).returning();
+      await audit(tx, "approve", "accounting_prepaid_balance", created.id, null, created, actor);
+      return { status: 201, id: created.id };
+    });
+    res.status(result.status).json({ id: result.id });
+  } catch (error) { handleError(error, res); }
+});
 
 router.get(path, async (_req, res) => {
   const result = await db.execute(sql`
@@ -72,6 +145,9 @@ router.post(path, async (req, res) => {
   }
   const actor = req.session.staffId!;
   const ref = reference.toUpperCase();
+  if (kind === "deposit" && /^MOCK-BOOKING-\d+$/.test(ref)) {
+    res.status(400).json({ error: "Approve this payment from the test booking payment list." }); return;
+  }
   const prepaidKind = kind as (typeof prepaidKinds)[number];
   try {
     const result = await db.transaction(async (tx) => {
@@ -138,86 +214,12 @@ router.post(`${path}/:id/movements`, async (req, res) => {
     res.status(400).json({ error: "Confirm the amount, date, reason and approved ledger account." }); return;
   }
 
-  const actor = req.session.staffId!;
-  const description = `Prepaid ${movement} · ${reason}`;
-  const value = formatMoney(amount.minorUnits);
   try {
-    const result = await db.transaction(async (tx) => {
-      const [source] = await tx.select({ kind: balances.kind, operationalSaleId: balances.operationalSaleId }).from(balances).where(eq(balances.id, id));
-      let gift: typeof giftCardsTable.$inferSelect | undefined;
-      let wallet: string | undefined;
-      if (source?.kind === "gift_card" && source.operationalSaleId !== null) {
-        const [owner] = await tx.select({ clientId: giftCardsTable.clientId }).from(giftCardsTable).where(eq(giftCardsTable.id, source.operationalSaleId));
-        if (!owner) throw new PaymentError("The linked gift card is missing.");
-        const [client] = await tx.select({ walletBalance: clientsTable.walletBalance }).from(clientsTable).where(eq(clientsTable.id, owner.clientId)).for("update");
-        [gift] = await tx.select().from(giftCardsTable).where(eq(giftCardsTable.id, source.operationalSaleId)).for("update");
-        if (!client || !gift) throw new PaymentError("The linked gift card or wallet is missing.");
-        wallet = client.walletBalance;
-      }
-      const [balance] = await tx.select({ record: balances, date: journals.entryDate, status: journals.status })
-        .from(balances).innerJoin(journals, eq(journals.id, balances.journalEntryId))
-        .where(eq(balances.id, id)).for("update", { of: journals });
-      if (!balance) throw new PaymentError("Prepaid balance not found.", 404);
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(1128354567, hashtext(${requestKey.toLowerCase()}))`);
-      const [prior] = await tx.select({ record: movements, date: journals.entryDate, description: journals.description, actor: journals.createdBy })
-        .from(movements).innerJoin(journals, eq(journals.id, movements.journalEntryId)).where(eq(movements.requestKey, requestKey));
-      if (prior) {
-        const [credit] = await tx.select({ id: lines.accountId }).from(lines)
-          .where(and(eq(lines.journalEntryId, prior.record.journalEntryId), sql`${lines.credit} > 0`));
-        if (prior.actor === actor && prior.record.balanceId === id && prior.record.movement === movement &&
-            prior.date === date && prior.description === description && prior.record.amount === value && credit?.id === accountId) {
-          return { status: 200, id: prior.record.id };
-        }
-        throw new PaymentError("This request key already belongs to another prepaid change.");
-      }
-      if (balance.status !== "posted" || date < balance.date) throw new PaymentError("Choose an active balance and a date after receipt.");
-      if (movement === "expiry" && (!balance.record.expiryDate || date <= balance.record.expiryDate)) {
-        throw new PaymentError("Record an expiry after the agreed expiry date.");
-      }
-      if (movement === "use" && balance.record.expiryDate && date > balance.record.expiryDate) {
-        throw new PaymentError("This balance was past its expiry date when used.");
-      }
-      const [usage] = await tx.select({ used: sql<string>`COALESCE(SUM(${movements.amount}), 0)` }).from(movements)
-        .innerJoin(journals, eq(journals.id, movements.journalEntryId))
-        .where(and(eq(movements.balanceId, id), eq(journals.status, "posted")));
-      const remaining = parseLedgerAmount(balance.record.originalAmount)!.minorUnits - parseLedgerAmount(usage.used)!.minorUnits;
-      if (amount.minorUnits > remaining) throw new PaymentError("This amount exceeds the outstanding prepaid balance.");
-      if (balance.record.operationalSaleId !== null && (movement === "use" || amount.minorUnits !== remaining)) {
-        throw new PaymentError("Record use from the salon workflow. A refund or expiry here closes the remaining balance.");
-      }
-      if (movement === "expiry" && amount.minorUnits !== remaining) throw new PaymentError("Record expiry for the full remaining balance.");
-      await assertOpenPeriod(tx, date);
-      const [account] = await tx.select().from(accountsTable).where(and(eq(accountsTable.id, accountId), eq(accountsTable.isActive, true)));
-      const valid = movement === "refund"
-        ? (await paymentFundsAccounts(tx)).some((funds) => funds.id === accountId && funds.code !== "1010")
-        : account?.type === "revenue" || (movement === "expiry" && account?.type === "liability");
-      if (!valid || accountId === balance.record.liabilityAccountId) throw new PaymentError("Choose the approved account for this change.");
-      if (gift && wallet !== undefined) {
-        const face = parseLedgerAmount(gift.remainingBalance)!.minorUnits;
-        const available = parseLedgerAmount(wallet)!.minorUnits;
-        if (gift.status !== "active" || face <= 0n || face > available) {
-          throw new PaymentError("The linked wallet and gift card balances need review.");
-        }
-        const newBalance = formatMoney(available - face);
-        await tx.update(giftCardsTable).set({ remainingBalance: "0.00", status: movement === "expiry" ? "expired" : "refunded" })
-          .where(eq(giftCardsTable.id, gift.id));
-        await tx.update(clientsTable).set({ walletBalance: newBalance }).where(eq(clientsTable.id, gift.clientId));
-        await tx.insert(walletTransactionsTable).values({
-          clientId: gift.clientId, type: "debit", amount: formatMoney(face), balanceAfter: newBalance,
-          description, referenceType: "gift_card", referenceId: gift.id,
-        });
-      }
-      const [journal] = await tx.insert(journals).values({
-        entryDate: date, description, referenceType: "accounting_prepaid_movement", referenceId: id, source: "prepaid", createdBy: actor,
-      }).returning();
-      await tx.insert(lines).values([
-        { journalEntryId: journal.id, accountId: balance.record.liabilityAccountId, debit: value },
-        { journalEntryId: journal.id, accountId, credit: value },
-      ]);
-      const [created] = await tx.insert(movements).values({ requestKey, balanceId: id, movement, amount: value, journalEntryId: journal.id }).returning();
-      await audit(tx, "post", "accounting_prepaid_movement", created.id, null, created, actor);
-      return { status: 201, id: created.id };
+    const result = await postPrepaidMovement({
+      mode: "manual", id, date, movement, accountId, requestKey, reason,
+      actor: req.session.staffId!, amount: amount.minorUnits,
     });
+    if (!result) throw new Error("Manual prepaid movement returned no result.");
     res.status(result.status).json({ id: result.id });
   } catch (error) { handleError(error, res); }
 });
@@ -321,16 +323,18 @@ router.post(`${path}/:id/extend`, async (req, res) => {
   }
   try {
     const [updated] = await db.transaction(async (tx) => {
-      const [balance] = await tx.select({ record: balances, status: journals.status }).from(balances)
-        .innerJoin(journals, eq(journals.id, balances.journalEntryId))
-        .where(eq(balances.id, id)).for("update", { of: journals });
-      if (!balance || balance.status !== "posted" || balance.record.expiryDate !== previousExpiryDate) {
-        throw new PaymentError("This balance or expiry date changed. Refresh and review it.");
+      const [source] = await tx.select({ kind: balances.kind, operationalSaleId: balances.operationalSaleId })
+        .from(balances).where(eq(balances.id, id));
+      const operationalId = source?.operationalSaleId;
+      const table = source?.kind === "package" ? clientPackagesTable :
+        source?.kind === "membership" ? clientMembershipsTable : source?.kind === "gift_card" ? giftCardsTable : undefined;
+      if (table && operationalId != null) {
+        const [linked] = await tx.select({ expiryDate: table.expiryDate }).from(table).where(eq(table.id, operationalId)).for("update");
+        if (!linked) throw new PaymentError("The linked prepaid purchase is missing.");
+        if (linked.expiryDate !== previousExpiryDate) throw new PaymentError("The linked purchase expiry changed. Refresh and review it.");
       }
-      const [expiry] = await tx.select({ id: movements.id }).from(movements)
-        .innerJoin(journals, eq(journals.id, movements.journalEntryId))
-        .where(and(eq(movements.balanceId, id), eq(movements.movement, "expiry"), eq(journals.status, "posted"))).limit(1);
-      if (expiry) throw new PaymentError("Reverse the posted expiry before extending this balance.");
+      await lockPrepaidBalanceForExtension(tx, id, previousExpiryDate);
+      if (table && operationalId != null) await tx.update(table).set({ expiryDate }).where(eq(table.id, operationalId));
       const changes = await tx.update(balances).set({ expiryDate }).where(eq(balances.id, id)).returning();
       await audit(tx, "extend_expiry", "accounting_prepaid_balance", id, { expiryDate: previousExpiryDate }, { expiryDate, reason }, req.session.staffId);
       return changes;
