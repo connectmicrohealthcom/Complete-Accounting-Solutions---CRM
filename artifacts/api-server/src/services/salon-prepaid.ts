@@ -1,9 +1,10 @@
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
   accountingPrepaidBalancesTable as balances, accountingPrepaidMovementsTable as movements, accountsTable,
-  db, giftCardsTable, journalEntriesTable as journals, journalLinesTable as lines,
+  db, giftCardsTable, clientPackagesTable, clientPackageUsageTable, clientMembershipsTable, clientMembershipUsageTable, journalEntriesTable as journals, journalLinesTable as lines,
 } from "@workspace/db";
 import { assertOpenPeriod, audit, CLOSED_PERIOD_MESSAGE, ensureDefaultAccounts, parseLedgerAmount, type AccountingTransaction } from "./accounting";
+import { PaymentError } from "./accounting-payments";
 import { formatMoney } from "./document-vat";
 import { randomUUID } from "node:crypto";
 import type { Response } from "express";
@@ -87,7 +88,7 @@ export async function lockSalonBalance(tx: AccountingTransaction, kind: Kind, sa
   return row.item;
 }
 
-export async function postSalonPrepaidUse(tx: AccountingTransaction, item: Item | undefined, usageCount: number, actor?: number) {
+export async function postSalonPrepaidUse(tx: AccountingTransaction, item: Item | undefined, usageCount: number, usageId: number, actor?: number) {
   if (!item) return;
   const total = item.serviceLimits?.reduce((sum, service) => sum + service.quantity, 0) ?? 0;
   if (total <= 0 || usageCount < 1 || usageCount > total) throw new SalonPrepaidError("There are no prepaid units left.");
@@ -99,7 +100,7 @@ export async function postSalonPrepaidUse(tx: AccountingTransaction, item: Item 
   const revenueId = await account(tx, "4000", "revenue");
   const [entry] = await tx.insert(journals).values({
     entryDate: date, description: `Prepaid service used · ${item.reference}`, source: "salon_prepaid",
-    referenceType: "salon_prepaid_use", referenceId: item.id, createdBy: actor,
+    referenceType: item.kind === "package" ? "salon_package_use" : "salon_membership_use", referenceId: usageId, createdBy: actor,
   }).returning({ id: journals.id });
   const amount = formatMoney(value);
   await tx.insert(lines).values([
@@ -110,6 +111,33 @@ export async function postSalonPrepaidUse(tx: AccountingTransaction, item: Item 
     journalEntryId: entry.id, balanceId: item.id, movement: "use", amount, requestKey: randomUUID(),
   }).returning();
   await audit(tx, "use", "accounting_prepaid_movement", movement.id, null, movement, actor);
+}
+
+export async function restoreSalonServiceUse(tx: AccountingTransaction, journal: typeof journals.$inferSelect, actor: number) {
+  if (!salonPrepaidEnabled()) throw new PaymentError("Salon service corrections are unavailable.", 404);
+  const isPackage = journal.referenceType === "salon_package_use";
+  const kind = isPackage ? "package" : "membership";
+  const [linked] = await tx.select({ saleId: balances.operationalSaleId }).from(movements)
+    .innerJoin(balances, eq(balances.id, movements.balanceId))
+    .where(and(eq(movements.journalEntryId, journal.id), eq(movements.movement, "use"), eq(balances.kind, kind)));
+  if (linked?.saleId == null || journal.referenceId === null) throw new PaymentError("The original salon use is missing.");
+  const purchaseTable = isPackage ? clientPackagesTable : clientMembershipsTable;
+  const [purchase] = await tx.select({ id: purchaseTable.id }).from(purchaseTable)
+    .where(eq(purchaseTable.id, linked.saleId)).for("update");
+  if (!purchase) throw new PaymentError("The linked salon purchase is missing.");
+  try {
+    if (!await lockSalonBalance(tx, kind, purchase.id)) throw new PaymentError("The original prepaid balance is missing.");
+  } catch (error) {
+    if (error instanceof SalonPrepaidError) throw new PaymentError(error.message, error.status);
+    throw error;
+  }
+
+  const usageTable = isPackage ? clientPackageUsageTable : clientMembershipUsageTable;
+  const purchaseColumn = isPackage ? clientPackageUsageTable.clientPackageId : clientMembershipUsageTable.clientMembershipId;
+  const [latest] = await tx.select().from(usageTable).where(eq(purchaseColumn, purchase.id)).orderBy(desc(usageTable.id)).limit(1);
+  if (latest?.id !== journal.referenceId) throw new PaymentError("Reverse the most recent salon service use first.");
+  await tx.delete(usageTable).where(eq(usageTable.id, latest.id));
+  await audit(tx, "reverse", isPackage ? "salon_package_use" : "salon_membership_use", latest.id, latest, { journalId: journal.id }, actor);
 }
 
 export type WalletAllocation = { legacy: bigint; entries: Array<{ item: Item; amount: bigint }> };

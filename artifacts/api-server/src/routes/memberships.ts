@@ -236,8 +236,8 @@ router.post("/client-memberships/:id/use", async (req, res): Promise<void> => {
         .where(eq(clientMembershipUsageTable.clientMembershipId, membershipId));
       const usedForService = used.filter((row) => row.serviceId === parsed.data.serviceId).length;
       if (usedForService >= quantity) throw new SalonPrepaidError("No remaining uses for this service");
-      await tx.insert(clientMembershipUsageTable).values({ clientMembershipId: membershipId, serviceId: parsed.data.serviceId, notes: parsed.data.notes });
-      await postSalonPrepaidUse(tx, posted, used.length + 1, req.session.staffId);
+      const [usage] = await tx.insert(clientMembershipUsageTable).values({ clientMembershipId: membershipId, serviceId: parsed.data.serviceId, notes: parsed.data.notes }).returning({ id: clientMembershipUsageTable.id });
+      await postSalonPrepaidUse(tx, posted, used.length + 1, usage.id, req.session.staffId);
       return quantity - usedForService - 1;
     });
     res.json({ success: true, remaining });

@@ -827,6 +827,17 @@ async function main(){
  await expectStatus(await post(usePath, { serviceId: automationService.id }), 200, "Recognize package use from the salon endpoint");
  const afterUse = await request<typeof balancesAfterPurchase>(prepaidRoute);
  assert.equal(afterUse.balances.find((row) => row.id === purchase.id)?.remaining, "65.34");
+ await expectStatus(await post(usePath, { serviceId: automationService.id }), 200, "Record a second package service");
+ const packageMovements = await request<Array<{ journalEntryId: number; movement: string }>>(`${prepaidRoute}/${purchase.id}/movements`);
+ const [latestPackageUse, firstPackageUse] = packageMovements.filter((entry) => entry.movement === "use");
+ await expectStatus(await post(`/api/accounting/journals/${firstPackageUse.journalEntryId}/reverse`), 409, "Reverse the newest package use first");
+ await expectStatus(await post(`/api/accounting/journals/${latestPackageUse.journalEntryId}/reverse`), 201, "Restore a package use and its liability");
+ assert.equal((await request<typeof balancesAfterPurchase>(prepaidRoute)).balances.find((row) => row.id === purchase.id)?.remaining, "65.34");
+ const repeatedUse = await post(usePath, { serviceId: automationService.id });
+ await expectStatus(repeatedUse, 200, "The restored package use can be booked again");
+ assert.equal((await repeatedUse.json() as { remaining: number }).remaining, 1);
+ const [newPackageUse] = await request<typeof packageMovements>(`${prepaidRoute}/${purchase.id}/movements`);
+ await expectStatus(await post(`/api/accounting/journals/${newPackageUse.journalEntryId}/reverse`), 201, "Reverse the replacement service use");
  await expectStatus(await post(`${prepaidRoute}/${purchase.id}/movements`, {
    date: auditDate, amount: "65.34", movement: "refund", reason: "Confirmed refund test",
    accountId: cash.id, requestKey: randomUUID(), confirmed: true,
@@ -834,6 +845,23 @@ async function main(){
  await expectStatus(await post(usePath, { serviceId: automationService.id }), 409, "Prevent use after package refund");
  const clientPackagesAfterRefund = await request<Array<{ id: number; status: string }>>(`/api/clients/${expiryClient.id}/packages`);
  assert.equal(clientPackagesAfterRefund.find((entry) => entry.id === bought.id)?.status, "cancelled");
+ const membershipPlan = await request<{ id: number }>("/api/membership-plans", {
+   method: "POST", body: JSON.stringify({ name: "Stage 3 membership reversal", price: 30, validityDays: 30,
+     services: [{ serviceId: automationService.id, quantity: 1 }] }),
+ });
+ const membershipPurchase = await request<{ id: number }>("/api/client-memberships", {
+   method: "POST", body: JSON.stringify({ clientId: expiryClient.id, planId: membershipPlan.id, startDate: auditDate, paymentMethod: "cash" }),
+ });
+ const membershipBalance = (await request<typeof balancesAfterPurchase>(prepaidRoute)).balances.find(
+   (row) => row.reference === `SALON-MEMBERSHIP-${membershipPurchase.id}`,
+ )!;
+ const membershipUse = `/api/client-memberships/${membershipPurchase.id}/use`;
+ await expectStatus(await post(membershipUse, { serviceId: automationService.id }), 200, "Use a prepaid membership service");
+ const [membershipMovement] = await request<typeof packageMovements>(`${prepaidRoute}/${membershipBalance.id}/movements`);
+ await expectStatus(await post(`/api/accounting/journals/${membershipMovement.journalEntryId}/reverse`), 201, "Restore a membership use and liability");
+ assert.equal((await request<typeof balancesAfterPurchase>(prepaidRoute)).balances.find((row) => row.id === membershipBalance.id)?.remaining, "30.00");
+ await expectStatus(await post(membershipUse, { serviceId: automationService.id }), 200, "The restored membership service can be booked again");
+
  const expiredPurchase = await request<{ id: number }>("/api/client-packages", {
    method: "POST", body: JSON.stringify({ packageId: autoPackage.id, clientId: expiryClient.id, purchaseDate: dateBefore(60) }),
  });
