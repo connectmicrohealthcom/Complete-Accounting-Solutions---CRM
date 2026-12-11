@@ -108,6 +108,11 @@ jobs:
           SMOKE_EMAIL: stage0-admin@completeaccounting.test
           SMOKE_PASSWORD: ${{ secrets.SMOKE_PASSWORD }}
         run: pnpm --filter @workspace/scripts stage3-smoke
+      - name: Stage 4 organization access smoke test
+        env:
+          NODE_ENV: test
+          SMOKE_BASE_URL: http://127.0.0.1:5001
+        run: pnpm --filter @workspace/scripts stage4-platform-smoke
       - name: Stop API
         if: always()
         run: if [ -f /tmp/cas-api.pids ]; then xargs -r kill < /tmp/cas-api.pids || true; fi

@@ -27,3 +27,4 @@ export * from "./inventory-movements";
 export * from "./accounting-party-vat";
 export * from "./accounting-einvoice-tests";
 export * from "./accounting-wallet-checkout";
+export * from "./platform";
