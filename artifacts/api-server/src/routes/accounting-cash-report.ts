@@ -138,7 +138,7 @@ router.get("/accounting/cash-profit-loss", async (req, res) => {
     prepaid_service_postings AS (
       SELECT event.id AS event_id, revenue.id AS account_id, event.entry_date, event.direction * movement.amount AS amount
       FROM journal_events event
-      JOIN journal_entries original ON original.id = event.original_id AND original.reference_type IN ('salon_prepaid_use', 'salon_package_use', 'salon_membership_use', 'sale')
+      JOIN journal_entries original ON original.id = event.original_id AND original.reference_type IN ('salon_prepaid_use', 'salon_package_use', 'salon_membership_use', 'salon_gift_card_use', 'sale')
       JOIN cas_private.accounting_prepaid_movements movement ON movement.journal_entry_id = original.id AND movement.movement = 'use'
       JOIN cas_private.accounting_prepaid_balances prepaid ON prepaid.id = movement.balance_id
       JOIN accounts revenue ON revenue.code = '4000'

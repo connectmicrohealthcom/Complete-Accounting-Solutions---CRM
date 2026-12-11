@@ -1,7 +1,7 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
 import {
   accountingPrepaidBalancesTable as balances, accountingPrepaidMovementsTable as movements, accountsTable,
-  db, giftCardsTable, clientPackagesTable, clientPackageUsageTable, clientMembershipsTable, clientMembershipUsageTable, journalEntriesTable as journals, journalLinesTable as lines,
+  db, clientsTable, giftCardsTable, walletTransactionsTable, clientPackagesTable, clientPackageUsageTable, clientMembershipsTable, clientMembershipUsageTable, journalEntriesTable as journals, journalLinesTable as lines,
 } from "@workspace/db";
 import { assertOpenPeriod, audit, CLOSED_PERIOD_MESSAGE, ensureDefaultAccounts, parseLedgerAmount, type AccountingTransaction } from "./accounting";
 import { PaymentError } from "./accounting-payments";
@@ -190,13 +190,15 @@ export async function saveWalletMovements(tx: AccountingTransaction, journalId: 
   }
 }
 
-export async function postStandaloneWalletUse(tx: AccountingTransaction, allocation: WalletAllocation, actor?: number) {
+export async function postStandaloneWalletUse(
+  tx: AccountingTransaction, allocation: WalletAllocation, actor?: number, directDebitId?: number,
+) {
   if (!allocation.entries.length) return;
   const date = salonDate();
   await assertOpenPeriod(tx, date);
   const [journal] = await tx.insert(journals).values({
     entryDate: date, description: "Gift-card wallet credit used", source: "salon_prepaid",
-    referenceType: "salon_prepaid_use", createdBy: actor,
+    referenceType: directDebitId === undefined ? "salon_prepaid_use" : "salon_gift_card_use", referenceId: directDebitId, createdBy: actor,
   }).returning();
   const total = allocation.entries.reduce((sum, item) => sum + item.amount, 0n);
   const revenue = await account(tx, "4000", "revenue");
@@ -205,6 +207,44 @@ export async function postStandaloneWalletUse(tx: AccountingTransaction, allocat
     { journalEntryId: journal.id, accountId: revenue, credit: formatMoney(total) },
   ]);
   await saveWalletMovements(tx, journal.id, allocation, actor);
+}
+
+export async function restoreDirectGiftUse(tx: AccountingTransaction, journal: typeof journals.$inferSelect, actor: number) {
+  if (!salonPrepaidEnabled()) throw new PaymentError("Gift-card corrections are unavailable.", 404);
+  const [debit] = await tx.select().from(walletTransactionsTable).where(eq(walletTransactionsTable.id, journal.referenceId ?? 0));
+  const [linked] = await tx.select({ movementId: movements.id, balanceId: balances.id, cardId: balances.operationalSaleId })
+    .from(movements).innerJoin(balances, eq(balances.id, movements.balanceId))
+    .where(and(eq(movements.journalEntryId, journal.id), eq(movements.movement, "use"), eq(balances.kind, "gift_card")));
+  if (!debit || debit.type !== "debit" || debit.referenceType !== "gift_card" ||
+      linked?.cardId == null || linked.cardId !== debit.referenceId) {
+    throw new PaymentError("The original gift-card redemption is missing.");
+  }
+  const [client] = await tx.select().from(clientsTable).where(eq(clientsTable.id, debit.clientId)).for("update");
+  const [card] = await tx.select().from(giftCardsTable).where(eq(giftCardsTable.id, linked.cardId)).for("update");
+  if (!client || !card || card.clientId !== client.id || card.status !== "active") {
+    throw new PaymentError("The gift card and wallet need review.");
+  }
+  try {
+    if (!await lockSalonBalance(tx, "gift_card", card.id)) throw new PaymentError("The original gift-card balance is missing.");
+  } catch (error) {
+    if (error instanceof SalonPrepaidError) throw new PaymentError(error.message, error.status);
+    throw error;
+  }
+  const [later] = await tx.select({ id: movements.id }).from(movements)
+    .innerJoin(journals, eq(journals.id, movements.journalEntryId))
+    .where(and(eq(movements.balanceId, linked.balanceId), eq(journals.status, "posted"), gt(movements.id, linked.movementId))).limit(1);
+  if (later) throw new PaymentError("Reverse the most recent gift-card use first.");
+  const restored = parseLedgerAmount(debit.amount)!.minorUnits;
+  const face = parseLedgerAmount(card.remainingBalance)!.minorUnits + restored;
+  if (face > parseLedgerAmount(card.creditAmount)!.minorUnits) throw new PaymentError("The gift card balance needs review.");
+  const wallet = formatMoney(parseLedgerAmount(client.walletBalance)!.minorUnits + restored);
+  await tx.update(giftCardsTable).set({ remainingBalance: formatMoney(face) }).where(eq(giftCardsTable.id, card.id));
+  await tx.update(clientsTable).set({ walletBalance: wallet }).where(eq(clientsTable.id, client.id));
+  const [credit] = await tx.insert(walletTransactionsTable).values({
+    clientId: client.id, type: "credit", amount: debit.amount, balanceAfter: wallet,
+    description: `Gift-card redemption reversal #${journal.id}`, referenceType: "wallet_reversal", referenceId: debit.id,
+  }).returning();
+  await audit(tx, "reverse", "salon_gift_card_use", debit.id, debit, credit, actor);
 }
 
 export async function postWalletSale(tx: AccountingTransaction, saleId: number, allocation: WalletAllocation, actor?: number) {

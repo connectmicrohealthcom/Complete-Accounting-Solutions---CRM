@@ -899,11 +899,34 @@ async function main(){
  const afterGiftUse = await request<typeof balancesAfterPurchase>(prepaidRoute);
  assert.equal(afterGiftUse.balances.find((row) => row.id === operationalGift.id)?.remaining, "75.00");
  assert.equal((await request<{ balance: number }>(walletPath)).balance, 90);
+ const [giftRedemption] = await request<typeof packageMovements>(`${prepaidRoute}/${operationalGift.id}/movements`);
+ await expectStatus(await post(`/api/accounting/journals/${giftRedemption.journalEntryId}/reverse`), 201, "Restore a direct gift-card redemption");
+ assert.equal((await request<{ balance: number }>(walletPath)).balance, 120);
+ assert.equal((await request<typeof balancesAfterPurchase>(prepaidRoute)).balances.find((row) => row.id === operationalGift.id)?.remaining, "100.00");
+ await expectStatus(await post(`${walletPath}/redeem`, {
+   amount: 30, description: "Reuse restored gift card", referenceType: "gift_card", referenceId: gift.id,
+ }), 200, "Redeem the restored gift-card amount again");
  await expectStatus(await post(`${prepaidRoute}/${operationalGift.id}/movements`, {
    date: auditDate, amount: "75.00", movement: "refund", reason: "Confirmed gift refund",
    accountId: cash.id, requestKey: randomUUID(), confirmed: true,
  }), 201, "Refund the remaining gift card and remove unspent face value from the wallet");
  assert.equal((await request<{ balance: number }>(walletPath)).balance, 0);
+
+ const shortGiftType = await request<{ id: number }>("/api/gift-card-types", {
+   method: "POST", body: JSON.stringify({ name: "Test expiring gift card", purchaseAmount: 20, creditAmount: 25, validityDays: 1 }),
+ });
+ const shortGift = await request<{ id: number }>("/api/gift-cards", {
+   method: "POST", body: JSON.stringify({ clientId: expiryClient.id, typeId: shortGiftType.id, paymentMethod: "cash" }),
+ });
+ const shortBalance = (await request<typeof balancesAfterPurchase>(prepaidRoute)).balances.find(
+   (row) => row.reference === `SALON-GIFT_CARD-${shortGift.id}`,
+ )!;
+ assert.equal((await request<{ balance: number }>(walletPath)).balance, 25);
+ const giftExpiry = await runSalonPrepaidExpiry(new Date(Date.now() + 2 * 86_400_000));
+ assert.deepEqual(giftExpiry.posted, [shortBalance.id]);
+ assert.deepEqual(giftExpiry.deferred, []);
+ assert.equal((await request<{ balance: number }>(walletPath)).balance, 0);
+ assert.equal((await request<typeof balancesAfterPurchase>(prepaidRoute)).balances.find((row) => row.id === shortBalance.id)?.remaining, "0.00");
 
  const [bookingStaff] = await db.insert(staffTable).values({
    name: "Stage 3 booking stylist", email: `stage3-booking-${randomUUID()}@test.local`,

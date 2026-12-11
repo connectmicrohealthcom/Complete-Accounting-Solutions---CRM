@@ -1,4 +1,4 @@
-import { allocateGiftWallet, postSalonPrepaidReceipt, postStandaloneWalletUse, salonDate, salonPrepaidEnabled, sendSalonPrepaidError, SalonPrepaidError } from "../services/salon-prepaid";
+import { allocateGiftWallet, postSalonPrepaidReceipt, postStandaloneWalletUse, salonDate, salonPrepaidEnabled, sendSalonPrepaidError, SalonPrepaidError, type WalletAllocation } from "../services/salon-prepaid";
 import { parseLedgerAmount } from "../services/accounting";
 import { formatMoney } from "../services/document-vat";
 import { Router, type IRouter } from "express";
@@ -225,9 +225,9 @@ router.post("/clients/:id/wallet/redeem", async (req, res): Promise<void> => {
       if (!amount || !wallet || wallet.minorUnits < amount.minorUnits) throw new SalonPrepaidError("Insufficient or invalid wallet balance", 400);
       const cardId = parsed.data.referenceType === "gift_card" ? parsed.data.referenceId : undefined;
       if (parsed.data.referenceType === "gift_card" && !cardId) throw new SalonPrepaidError("Gift card referenceId is required", 400);
+      let allocation: WalletAllocation | undefined;
       if (salonPrepaidEnabled()) {
-        const allocation = await allocateGiftWallet(tx, clientId, wallet.minorUnits, amount.minorUnits, cardId);
-        await postStandaloneWalletUse(tx, allocation, req.session.staffId);
+        allocation = await allocateGiftWallet(tx, clientId, wallet.minorUnits, amount.minorUnits, cardId);
       } else if (cardId) {
         const [card] = await tx.select().from(giftCardsTable).where(eq(giftCardsTable.id, cardId)).for("update");
         if (!card || card.clientId !== clientId) throw new SalonPrepaidError("Gift card not found for client", 404);
@@ -238,10 +238,11 @@ router.post("/clients/:id/wallet/redeem", async (req, res): Promise<void> => {
       }
       const balance = formatMoney(wallet.minorUnits - amount.minorUnits);
       await tx.update(clientsTable).set({ walletBalance: balance }).where(eq(clientsTable.id, clientId));
-      await tx.insert(walletTransactionsTable).values({
+      const [debit] = await tx.insert(walletTransactionsTable).values({
         clientId, type: "debit", amount: amount.decimal, balanceAfter: balance, description: parsed.data.description,
         referenceType: parsed.data.referenceType, referenceId: parsed.data.referenceId,
-      });
+      }).returning({ id: walletTransactionsTable.id });
+      if (allocation) await postStandaloneWalletUse(tx, allocation, req.session.staffId, cardId === undefined ? undefined : debit.id);
       return Number(balance);
     });
     res.json({ clientId, balance: newBalance });

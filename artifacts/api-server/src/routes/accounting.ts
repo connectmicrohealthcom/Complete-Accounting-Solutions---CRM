@@ -6,7 +6,7 @@ import { audit, isCalendarDate, assertOpenPeriod, CLOSED_PERIOD_MESSAGE, lockPer
 
 import { hasAccountingAccess, requireAccountingAccess } from "../services/accounting-access";
 import { formatMoney, parseTaxRate } from "../services/document-vat";
-import { restoreSalonServiceUse, salonDate } from "../services/salon-prepaid";
+import { restoreDirectGiftUse, restoreSalonServiceUse, salonDate } from "../services/salon-prepaid";
 import { previewOpeningBalances } from "../services/opening-balances";
 
 import { canApprovePayment, guardPaymentJournalReversal, lockPaymentSource, lockPaymentSources, openPaymentBalances, PaymentError, rejectLegacyControlAllocation } from "../services/accounting-payments";
@@ -224,7 +224,8 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
         }
       }
       const salonServiceUse = original.referenceType === "salon_package_use" || original.referenceType === "salon_membership_use";
-      if (salonServiceUse && !await hasAccountingAccess(tx, req, "manage_prepaid_balances")) {
+      const directGiftUse = original.referenceType === "salon_gift_card_use";
+      if ((salonServiceUse || directGiftUse) && !await hasAccountingAccess(tx, req, "manage_prepaid_balances")) {
         throw new PaymentError("You do not have prepaid ledger permission.", 403);
       }
       const [managedUse] = original.referenceType === "sale" ? await tx.select({ id: accountingPrepaidMovementsTable.id })
@@ -336,10 +337,11 @@ router.post("/accounting/journals/:id/reverse", async(req,res)=>{
       `);
       if (matched.rows.length) throw new PaymentError("Remove the bank match before reversing this journal.");
       const now = new Date();
-      const entryDate = salonServiceUse || ["accounting_credit", "accounting_refund", "accounting_card_settlement", "accounting_staff_payable", "accounting_staff_payout", "accounting_prepaid_balance", "accounting_prepaid_movement"].includes(original.referenceType ?? "")
+      const entryDate = salonServiceUse || directGiftUse || ["accounting_credit", "accounting_refund", "accounting_card_settlement", "accounting_staff_payable", "accounting_staff_payout", "accounting_prepaid_balance", "accounting_prepaid_movement"].includes(original.referenceType ?? "")
         ? salonDate(now)
         : now.toISOString().slice(0, 10);
       if (salonServiceUse) await restoreSalonServiceUse(tx, original, actor);
+      if (directGiftUse) await restoreDirectGiftUse(tx, original, actor);
       await assertOpenPeriod(tx, entryDate);
       const lines=await tx.select().from(journalLinesTable).where(eq(journalLinesTable.journalEntryId,id));
       const [reversal]=await tx.insert(journalEntriesTable).values({
