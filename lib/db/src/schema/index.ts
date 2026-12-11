@@ -25,3 +25,4 @@ export * from "./accounting-staff-payables";
 export * from "./accounting-prepaid";
 export * from "./inventory-movements";
 export * from "./accounting-party-vat";
+export * from "./accounting-einvoice-tests";

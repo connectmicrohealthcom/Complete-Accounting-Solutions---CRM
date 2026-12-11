@@ -1,5 +1,11 @@
 # Change Log
 
+## 11 December 2026 — E-invoice test workflow
+
+- Test a posted customer invoice and a linked credit note with sample business identities and simulated provider responses.
+- Keep rejected and accepted attempts, preserve document totals, prevent duplicate acceptance, and require acceptance of the original invoice before its credit note.
+- The test screen runs only in test environments or explicitly enabled development environments. The test payload is for CAS acceptance testing. It does not issue a statutory invoice, contact a provider or post accounting entries.
+
 ## 11 December 2026 — Customer and supplier VAT defaults
 
 - Save a VAT code, price entry mode and rounding preference for a named customer or supplier. The user can review or override copied values before posting.

@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { blankVat, VatPartyDefaults, vatPartyKey, vatPartyRoute, type VatParty } from "./vat-party-defaults";
+import { EInvoiceTest } from "./einvoice-test";
 import { DocumentCredits } from "./document-credits";
 
 type Kind = "customer_invoice" | "supplier_bill";
@@ -52,6 +53,11 @@ export function AccountingDocumentDrafts({
   const client = useQueryClient();
   const query = useQuery({ queryKey: cacheKey, queryFn: () => request<Draft[]>(route) });
   const partyQuery = useQuery({ queryKey: vatPartyKey, queryFn: () => request<VatParty[]>(vatPartyRoute) });
+  const invoiceTest = useQuery({
+    queryKey: ["accounting", "einvoice-test"],
+    queryFn: () => request<{ enabled: boolean }>("/api/accounting/einvoice-test"),
+    enabled: canPost,
+  });
   const taxQuery = useQuery({ queryKey: taxKey, queryFn: () => request<TaxCode[]>(taxRoute) });
   const addTax = useMutation({
     mutationFn: (fields: Record<string, FormDataEntryValue>) => request<TaxCode>(taxRoute, {
@@ -240,6 +246,8 @@ export function AccountingDocumentDrafts({
             {canPost && <Button type="button" variant="outline" disabled={save.isPending || post.isPending} onClick={() => { post.reset(); setPosting(draft); }}>Review posting</Button>}
           </div>}
           {draft.journalEntryId && <DocumentCredits id={draft.id} date={draft.documentDate} canPost={canCredit} canReverse={canReverse} canWriteOff={canWriteOff && draft.kind === "customer_invoice"} accounts={accounts} request={request} onLedgerChange={onLedgerChange} />}
+          {canPost && invoiceTest.data?.enabled && draft.kind === "customer_invoice" && draft.journalEntryId &&
+            <EInvoiceTest id={draft.id} request={request} />}
           {posting?.id === draft.id && <form className="w-full space-y-3 border-t pt-3" onSubmit={(event) => {
             event.preventDefault();
             post.mutate({ draft, ledgerAccountId: Number(new FormData(event.currentTarget).get("ledgerAccountId")) });

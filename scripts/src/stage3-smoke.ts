@@ -201,11 +201,42 @@ async function main(){
  assert.equal(Math.round((afterApproval.totalRevenue - beforeCash.totalRevenue) * 100), 2857);
  const pairedCredits = await Promise.all([post(creditRoute, creditBody), post(creditRoute, creditBody)]);
  assert.deepEqual(pairedCredits.map((response) => response.status).sort(), [200, 201]);
- const credit = await pairedCredits[0].json() as { journalEntryId: number; vat: string; amount: string };
+ const credit = await pairedCredits[0].json() as { id: number; journalEntryId: number; vat: string; amount: string };
  assert.equal(credit.vat, "1.90");
  assert.equal(credit.amount, "40.00");
  const afterCredit = await request<typeof balancesBeforeCredit>(paymentRoute);
  assert.equal(afterCredit.balances.find((balance) => balance.id === source.id)?.remaining, "35.00");
+ const testAvailability = await request<{ enabled: boolean }>("/api/accounting/einvoice-test");
+ if (testAvailability.enabled) {
+   const path = `/api/accounting/einvoice-test/documents/${taxableInvoice.id}`;
+   const before = (await request<unknown[]>("/api/accounting/journals")).length;
+   await expectStatus(await post(path, { creditId: credit.id, outcome: "accept", requestKey: randomUUID() }),
+     409, "Require original test acceptance before linked credit");
+   const rejected = await request<{ status: string }>(path, {
+     method: "POST", body: JSON.stringify({ outcome: "reject", requestKey: randomUUID() }),
+   });
+   assert.equal(rejected.status, "rejected");
+   const acceptance = { outcome: "accept", requestKey: randomUUID() };
+   const simultaneous = await Promise.all([post(path, acceptance), post(path, acceptance)]);
+   assert.deepEqual(simultaneous.map((response) => response.status).sort(), [200, 201]);
+   type TestResult = { id: number; reference: string; status: string; payload: {
+     number: string; originalInvoiceNumber: string | null; net: string; vat: string; gross: string;
+   } };
+   const [accepted, retried] = await Promise.all(simultaneous.map((response) => response.json() as Promise<TestResult>));
+   assert.equal(accepted.status, "accepted");
+   assert.equal(accepted.id, retried.id);
+   assert.match(accepted.reference, /^MOCK-/);
+   assert.deepEqual([accepted.payload.net, accepted.payload.vat, accepted.payload.gross], ["100.00", "5.00", "105.00"]);
+   await expectStatus(await post(path, { ...acceptance, requestKey: randomUUID() }), 409, "Prevent duplicate invoice test acceptance");
+   const linked = await request<TestResult>(path, {
+     method: "POST", body: JSON.stringify({ creditId: credit.id, outcome: "accept", requestKey: randomUUID() }),
+   });
+   assert.equal(linked.status, "accepted");
+   assert.equal(linked.payload.originalInvoiceNumber, accepted.payload.number);
+   assert.deepEqual([linked.payload.net, linked.payload.vat, linked.payload.gross], ["38.10", "1.90", "40.00"]);
+   assert.equal((await request<TestResult[]>(path)).length, 3);
+   assert.equal((await request<unknown[]>("/api/accounting/journals")).length, before);
+ }
  const debt = await post(creditRoute, {
    ...creditBody, amount: "10.00", expenseAccountId: expenseAccount.id, purpose: "write_off", requestKey: randomUUID(),
  });
