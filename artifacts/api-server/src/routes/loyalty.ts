@@ -1,4 +1,4 @@
-import { lockSalonBalance, postSalonPrepaidReceipt, postSalonPrepaidUse, salonDate, sendSalonPrepaidError, SalonPrepaidError } from "../services/salon-prepaid";
+import { lockSalonBalance, postSalonPrepaidReceipt, postSalonPrepaidUse, salonDate, salonPurchaseStatuses, sendSalonPrepaidError, SalonPrepaidError } from "../services/salon-prepaid";
 import { Router, type IRouter } from "express";
 import { eq, and, desc, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -134,13 +134,14 @@ router.get("/clients/:id/packages", async (req, res): Promise<void> => {
     .leftJoin(packagesTable, eq(clientPackagesTable.packageId, packagesTable.id))
     .where(eq(clientPackagesTable.clientId, clientId))
     .orderBy(desc(clientPackagesTable.purchasedAt));
+  const statuses = await salonPurchaseStatuses("package", rows.map((row) => row.client_packages.id));
   res.json(rows.map(row => ({
     id: row.client_packages.id,
     packageId: row.client_packages.packageId,
     packageName: row.packages?.name ?? "Unknown",
     purchasedAt: row.client_packages.purchasedAt.toISOString(),
     expiryDate: row.client_packages.expiryDate,
-    status: row.client_packages.expiryDate < new Date().toISOString().split("T")[0] ? "expired" : "active",
+    status: statuses.get(row.client_packages.id) ?? (row.client_packages.expiryDate < salonDate() ? "expired" : "active"),
   })));
 });
 
@@ -185,10 +186,11 @@ router.get("/clients/:id/loyalty", async (req, res): Promise<void> => {
     .leftJoin(packagesTable, eq(clientPackagesTable.packageId, packagesTable.id))
     .where(eq(clientPackagesTable.clientId, params.data.id));
 
+  const statuses = await salonPurchaseStatuses("package", clientPackages.map((row) => row.client_packages.id));
   const activePackages = await Promise.all(
     clientPackages.map(async (cp) => {
       const pkg = cp.packages;
-      if (!pkg) return null;
+      if (!pkg || statuses.has(cp.client_packages.id) || cp.client_packages.expiryDate < salonDate()) return null;
 
       const pkgServices = await db
         .select({ serviceId: packageServicesTable.serviceId, serviceName: servicesTable.name, quantity: packageServicesTable.quantity })

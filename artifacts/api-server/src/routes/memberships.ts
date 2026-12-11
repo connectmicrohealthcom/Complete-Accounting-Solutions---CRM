@@ -1,4 +1,4 @@
-import { lockSalonBalance, postSalonPrepaidReceipt, postSalonPrepaidUse, salonDate, sendSalonPrepaidError, SalonPrepaidError } from "../services/salon-prepaid";
+import { lockSalonBalance, postSalonPrepaidReceipt, postSalonPrepaidUse, salonDate, salonPurchaseStatuses, sendSalonPrepaidError, SalonPrepaidError } from "../services/salon-prepaid";
 import { Router, type IRouter } from "express";
 import { eq, and, desc, sql } from "drizzle-orm";
 import {
@@ -164,6 +164,7 @@ router.get("/clients/:id/memberships", async (req, res): Promise<void> => {
     .where(eq(clientMembershipsTable.clientId, clientId))
     .orderBy(desc(clientMembershipsTable.purchasedAt));
 
+  const statuses = await salonPurchaseStatuses("membership", memberships.map((row) => row.client_memberships.id));
   const result = await Promise.all(memberships.map(async (row) => {
     const m = row.client_memberships;
     const plan = row.membership_plans;
@@ -186,7 +187,7 @@ router.get("/clients/:id/memberships", async (req, res): Promise<void> => {
     }
 
     const today = new Date().toISOString().split("T")[0];
-    const status = m.status === "cancelled" ? "cancelled" : m.expiryDate < today ? "expired" : "active";
+    const status = statuses.get(m.id) ?? (m.status === "cancelled" ? "cancelled" : m.expiryDate < today ? "expired" : "active");
 
     return {
       id: m.id,
@@ -251,11 +252,12 @@ router.get("/memberships/sales", async (_req, res): Promise<void> => {
     .leftJoin(membershipPlansTable, eq(clientMembershipsTable.planId, membershipPlansTable.id))
     .orderBy(desc(clientMembershipsTable.purchasedAt));
 
-  const today = new Date().toISOString().split("T")[0];
+  const today = salonDate();
+  const statuses = await salonPurchaseStatuses("membership", sales.map((row) => row.client_memberships.id));
 
   res.json(sales.map((row) => {
     const m = row.client_memberships;
-    const status = m.status === "cancelled" ? "cancelled" : m.expiryDate < today ? "expired" : "active";
+    const status = statuses.get(m.id) ?? (m.status === "cancelled" ? "cancelled" : m.expiryDate < today ? "expired" : "active");
     return {
       id: m.id,
       clientId: m.clientId,

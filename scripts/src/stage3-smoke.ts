@@ -830,6 +830,20 @@ async function main(){
    accountId: cash.id, requestKey: randomUUID(), confirmed: true,
  }), 201, "Refund remaining package and close service access");
  await expectStatus(await post(usePath, { serviceId: automationService.id }), 409, "Prevent use after package refund");
+ const clientPackagesAfterRefund = await request<Array<{ id: number; status: string }>>(`/api/clients/${expiryClient.id}/packages`);
+ assert.equal(clientPackagesAfterRefund.find((entry) => entry.id === bought.id)?.status, "cancelled");
+ const expiredPurchase = await request<{ id: number }>("/api/client-packages", {
+   method: "POST", body: JSON.stringify({ packageId: autoPackage.id, clientId: expiryClient.id, purchaseDate: dateBefore(60) }),
+ });
+ const expiredBalances = await request<typeof balancesAfterPurchase>(prepaidRoute);
+ const expiredPackage = expiredBalances.balances.find((row) => row.reference === `SALON-PACKAGE-${expiredPurchase.id}`)!;
+ await expectStatus(await post(`${prepaidRoute}/${expiredPackage.id}/movements`, {
+   date: auditDate, amount: "98.00", movement: "expiry", reason: "Confirmed expiry test",
+   accountId: revenue.id, requestKey: randomUUID(), confirmed: true,
+ }), 201, "Release a fully expired package liability");
+ assert.equal((await request<typeof balancesAfterPurchase>(prepaidRoute)).balances.find((row) => row.id === expiredPackage.id)?.remaining, "0.00");
+
+
 
  const giftBefore = await request<typeof balancesAfterPurchase>(prepaidRoute);
  const operationalGift = giftBefore.balances.find((row) => row.reference === `SALON-GIFT_CARD-${gift.id}`)!;

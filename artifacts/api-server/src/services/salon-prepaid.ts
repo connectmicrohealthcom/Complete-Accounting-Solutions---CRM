@@ -1,7 +1,7 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import {
   accountingPrepaidBalancesTable as balances, accountingPrepaidMovementsTable as movements, accountsTable,
-  giftCardsTable, journalEntriesTable as journals, journalLinesTable as lines,
+  db, giftCardsTable, journalEntriesTable as journals, journalLinesTable as lines,
 } from "@workspace/db";
 import { assertOpenPeriod, audit, CLOSED_PERIOD_MESSAGE, ensureDefaultAccounts, parseLedgerAmount, type AccountingTransaction } from "./accounting";
 import { formatMoney } from "./document-vat";
@@ -197,4 +197,27 @@ export async function postWalletSale(tx: AccountingTransaction, saleId: number, 
   }
   await tx.insert(lines).values(posting);
   await saveWalletMovements(tx, journal.id, allocation, actor);
+}
+
+export async function salonPurchaseStatuses(kind: "package" | "membership", ids: number[]) {
+  const result = new Map<number, "cancelled" | "expired">();
+  if (!salonPrepaidEnabled() || ids.length === 0) return result;
+  const rows = await db.select({
+    saleId: balances.operationalSaleId,
+    sourceStatus: journals.status,
+    terminal: sql<"refund" | "expiry" | null>`(
+      SELECT movement.movement FROM cas_private.accounting_prepaid_movements movement
+      JOIN journal_entries posting ON posting.id = movement.journal_entry_id
+      WHERE movement.balance_id = ${balances.id} AND posting.status = 'posted'
+        AND movement.movement IN ('refund', 'expiry')
+      ORDER BY movement.id DESC LIMIT 1
+    )`,
+  }).from(balances).innerJoin(journals, eq(journals.id, balances.journalEntryId))
+    .where(and(eq(balances.kind, kind), inArray(balances.operationalSaleId, ids)));
+  for (const row of rows) {
+    if (row.saleId === null) continue;
+    if (row.sourceStatus !== "posted" || row.terminal === "refund") result.set(row.saleId, "cancelled");
+    else if (row.terminal === "expiry") result.set(row.saleId, "expired");
+  }
+  return result;
 }
